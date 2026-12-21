@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "composite": true,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "outDir": "./dist/types-core",
+    "rootDir": "./src",
+    "tsBuildInfoFile": "./dist/tsconfig.core.tsbuildinfo",
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "types": [],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "strict": true,
+    "skipLibCheck": true
+  },
+  "include": ["src/index.ts", "src/core/**/*"],
+  "exclude": ["src/webgl/**/*", "test/**/*", "dist", "node_modules"]
+}

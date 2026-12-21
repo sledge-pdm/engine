@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "composite": true,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "outDir": "./dist/types-webgl",
+    "rootDir": "./src",
+    "tsBuildInfoFile": "./dist/tsconfig.webgl.tsbuildinfo",
+    "target": "ES2023",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": [],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "strict": true,
+    "skipLibCheck": true
+  },
+  "references": [{ "path": "./tsconfig.core.json" }],
+  "include": ["src/webgl/**/*"],
+  "exclude": ["test/**/*", "dist", "node_modules"]
+}

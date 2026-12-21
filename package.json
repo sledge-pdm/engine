@@ -1,0 +1,36 @@
+{
+  "name": "@sledge-pdm/engine",
+  "version": "0.1.0",
+  "description": "Headless 256px tile engine and WebGL2 tile compositor for sledge",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./core": "./src/core/index.ts",
+    "./webgl": "./src/webgl/index.ts"
+  },
+  "scripts": {
+    "tsc": "pnpm exec tsc --build tsconfig.core.json tsconfig.webgl.json && pnpm exec tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run -c ./vitest.config.ts",
+    "test:unit": "vitest run -c ./vitest.config.ts --project unit",
+    "test:webgl": "vitest run -c ./vitest.config.ts --project webgl",
+    "prettier": "prettier --write . --config .prettierrc",
+    "format": "pnpm prettier"
+  },
+  "dependencies": {
+    "msgpackr": "^2.1.0",
+    "pako": "^3.0.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.3",
+    "@types/pako": "^2.0.4",
+    "@vitest/browser-playwright": "^4.1.10",
+    "playwright": "1.63.0",
+    "prettier": "^3.9.9",
+    "prettier-plugin-organize-imports": "^4.3.0",
+    "typescript": "^6.0.2",
+    "vitest": "^4.1.10"
+  }
+}
