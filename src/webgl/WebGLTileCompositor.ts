@@ -16,6 +16,7 @@ import {
   type TileKey,
   type TileProvider,
 } from '../core';
+import { disposeEffectGlContext } from './effectsWebGL';
 import { GpuTileCache, type GpuCacheMode, type GpuSlotHandle, type GpuTileCacheStats } from './gpuTileCache';
 import { BLEND_2D_FRAG_300ES, BLEND_ARRAY_FRAG_300ES, BLIT_TILE_FRAG_300ES, BLIT_TILE_VERT_300ES, QUAD_VERT_300ES } from './shaders';
 
@@ -32,9 +33,11 @@ export class WebGLTileCompositor {
   private readonly canvas: HTMLCanvasElement;
   private readonly tiles: TileProvider;
   private readonly options?: WebGLTileCompositorOptions;
-  private gl: WebGL2RenderingContext;
+  private readonly gl: WebGL2RenderingContext;
   private readonly gpuCache: GpuTileCache;
   private readonly maxTextureSize: number;
+  private readonly maxCompositeTiles: number;
+  private readonly premultiplyOutput: boolean;
 
   private fbo!: WebGLFramebuffer;
   private vao!: WebGLVertexArrayObject;
@@ -46,15 +49,17 @@ export class WebGLTileCompositor {
   private progBlendArray!: CachedProgram;
 
   private readonly compositeCache = new Map<TileKey, CompositeCacheEntry>();
+  private compositeAccessSeq = 0;
   private freeRgbaTiles: WebGLTexture[] = [];
   private freeR8Tiles: WebGLTexture[] = [];
 
   private readonly strokeMaskCache = new Map<string, CachedStrokeMaskTile>();
   private readonly floatLiftCache = new Map<string, CachedFloatLiftTile>();
-  private cachedFloatImage?: CachedFloatingImage;
+  private readonly cachedFloatImages = new Map<string, CachedFloatingImage>();
   private readonly patchTileCache = new Map<string, CachedPatchTile>();
   private readonly patchBufferIds = new WeakMap<Uint8Array, number>();
   private nextPatchBufferId = 1;
+  private frameOverlayUploads = 0;
 
   private contextLost = false;
   private disposed = false;
@@ -67,11 +72,12 @@ export class WebGLTileCompositor {
     this.tiles = tiles;
     this.options = options;
 
+    const requestedPremultiply = options?.contextAttributes?.premultipliedAlpha ?? true;
     const gl = canvas.getContext('webgl2', {
       preserveDrawingBuffer: true,
       antialias: false,
       alpha: true,
-      premultipliedAlpha: true,
+      premultipliedAlpha: requestedPremultiply,
       powerPreference: 'high-performance',
       ...options?.contextAttributes,
     });
@@ -79,7 +85,9 @@ export class WebGLTileCompositor {
       throw new Error('WebGLTileCompositor: WebGL2 is not available');
     }
     this.gl = gl;
+    this.premultiplyOutput = gl.getContextAttributes()?.premultipliedAlpha ?? requestedPremultiply;
     this.maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 4096;
+    this.maxCompositeTiles = Math.max(128, options?.maxHotTiles ?? 512);
 
     this.gpuCache = new GpuTileCache(gl, tiles, {
       mode: options?.gpuCacheMode ?? 'array-atlas',
@@ -127,12 +135,20 @@ export class WebGLTileCompositor {
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
+      const maxTx = Math.ceil(w / TILE_SIZE) - 1;
+      const maxTy = Math.ceil(h / TILE_SIZE) - 1;
+      for (const [key, entry] of Array.from(this.compositeCache.entries())) {
+        if (entry.tx > maxTx || entry.ty > maxTy) {
+          this.releaseRgbaTile(entry.texture);
+          this.compositeCache.delete(key);
+        }
+      }
     }
   }
 
   invalidateCache(): void {
     for (const entry of this.compositeCache.values()) {
-      this.freeRgbaTiles.push(entry.texture);
+      this.releaseRgbaTile(entry.texture);
     }
     this.compositeCache.clear();
     this.releaseAllOverlayCaches();
@@ -145,14 +161,15 @@ export class WebGLTileCompositor {
 
   compose(scene: RenderScene, options?: ComposeOptions): ComposeStats {
     if (this.disposed || this.isContextLost()) {
-      return { drawCalls: 0, tilesEvaluated: 0, tilesRecomposed: 0, tilesCacheHit: 0 };
+      return { drawCalls: 0, tilesEvaluated: 0, tilesRecomposed: 0, tilesCacheHit: 0, overlayUploads: 0 };
     }
 
     const { width, height } = scene.canvasSize;
     if (width <= 0 || height <= 0) {
-      return { drawCalls: 0, tilesEvaluated: 0, tilesRecomposed: 0, tilesCacheHit: 0 };
+      return { drawCalls: 0, tilesEvaluated: 0, tilesRecomposed: 0, tilesCacheHit: 0, overlayUploads: 0 };
     }
     this.resize(width, height);
+    this.frameOverlayUploads = 0;
 
     const gl = this.gl;
     const useCache = options?.useCompositeCache ?? true;
@@ -160,12 +177,13 @@ export class WebGLTileCompositor {
     this.pruneOverlayCaches(overlays);
 
     const vis = options?.visibleRect ?? { x: 0, y: 0, width, height };
+    const hasVisibleArea = vis.width > 0 && vis.height > 0;
     const maxTx = Math.ceil(width / TILE_SIZE) - 1;
     const maxTy = Math.ceil(height / TILE_SIZE) - 1;
     const tx0 = Math.max(0, Math.floor(vis.x / TILE_SIZE));
     const ty0 = Math.max(0, Math.floor(vis.y / TILE_SIZE));
-    const tx1 = Math.min(maxTx, Math.floor((vis.x + vis.width - 1) / TILE_SIZE));
-    const ty1 = Math.min(maxTy, Math.floor((vis.y + vis.height - 1) / TILE_SIZE));
+    const tx1 = hasVisibleArea ? Math.min(maxTx, Math.ceil((vis.x + vis.width) / TILE_SIZE) - 1) : -1;
+    const ty1 = hasVisibleArea ? Math.min(maxTy, Math.ceil((vis.y + vis.height) / TILE_SIZE) - 1) : -1;
 
     const bottomToTop = collectVisibleBottomToTop(scene.layers);
 
@@ -173,7 +191,9 @@ export class WebGLTileCompositor {
     gl.disable(gl.BLEND);
     gl.disable(gl.SCISSOR_TEST);
     gl.viewport(0, 0, width, height);
-    gl.clearColor(scene.background[0] / 255, scene.background[1] / 255, scene.background[2] / 255, scene.background[3] / 255);
+    const bgA = scene.background[3] / 255;
+    const bgRgbScale = this.premultiplyOutput ? bgA / 255 : 1 / 255;
+    gl.clearColor(scene.background[0] * bgRgbScale, scene.background[1] * bgRgbScale, scene.background[2] * bgRgbScale, bgA);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     let drawCalls = 0;
@@ -188,11 +208,19 @@ export class WebGLTileCompositor {
         tilesEvaluated++;
         const key = makeTileKey(tx, ty);
         const evalRes = this.evaluateTileSignature(tx, ty, key, scene, bottomToTop, overlays, useCache);
-        if (!evalRes.hasContribution) continue;
+        if (!evalRes.hasContribution) {
+          const stale = this.compositeCache.get(key);
+          if (stale) {
+            this.releaseRgbaTile(stale.texture);
+            this.compositeCache.delete(key);
+          }
+          continue;
+        }
 
         if (useCache) {
           const cached = this.compositeCache.get(key);
           if (cached && cached.signature === evalRes.signature) {
+            cached.lastUsedSeq = ++this.compositeAccessSeq;
             tilesCacheHit++;
             tilesToBlit.push({ tx, ty, texture: cached.texture });
             continue;
@@ -206,11 +234,13 @@ export class WebGLTileCompositor {
         if (useCache) {
           let entry = this.compositeCache.get(key);
           if (!entry) {
+            this.evictCompositeCacheIfNeeded(key);
             const tex = this.acquireRgbaTile();
-            entry = { signature: evalRes.signature, texture: tex };
+            entry = { tx, ty, signature: evalRes.signature, texture: tex, lastUsedSeq: ++this.compositeAccessSeq };
             this.compositeCache.set(key, entry);
           } else {
             entry.signature = evalRes.signature;
+            entry.lastUsedSeq = ++this.compositeAccessSeq;
           }
           const prevCachedTex = entry.texture;
           entry.texture = rendered.texture;
@@ -255,7 +285,7 @@ export class WebGLTileCompositor {
     gl.bindVertexArray(null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-    return { drawCalls, tilesEvaluated, tilesRecomposed, tilesCacheHit };
+    return { drawCalls, tilesEvaluated, tilesRecomposed, tilesCacheHit, overlayUploads: this.frameOverlayUploads };
   }
 
   renderToRgba(scene: RenderScene, options?: Pick<ComposeOptions, 'overlays'>): Uint8ClampedArray {
@@ -350,13 +380,23 @@ export class WebGLTileCompositor {
     this.freeRgbaTiles = [];
     this.freeR8Tiles = [];
     this.gpuCache.dispose();
+    disposeEffectGlContext(this.gl);
   }
 
   private initGlResources(): void {
     const gl = this.gl;
-    this.fbo = gl.createFramebuffer()!;
-    this.vao = gl.createVertexArray()!;
-    this.vbo = gl.createBuffer()!;
+    const fbo = gl.createFramebuffer();
+    const vao = gl.createVertexArray();
+    const vbo = gl.createBuffer();
+    if (!fbo || !vao || !vbo) {
+      if (fbo) gl.deleteFramebuffer(fbo);
+      if (vao) gl.deleteVertexArray(vao);
+      if (vbo) gl.deleteBuffer(vbo);
+      throw new Error('WebGLTileCompositor: failed to allocate WebGL2 FBO/VAO/VBO');
+    }
+    this.fbo = fbo;
+    this.vao = vao;
+    this.vbo = vbo;
 
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
@@ -367,7 +407,7 @@ export class WebGLTileCompositor {
 
     this.pingPong = [this.createRgbaTileTexture(), this.createRgbaTileTexture()];
 
-    this.progBlit = compileProgram(gl, BLIT_TILE_VERT_300ES, BLIT_TILE_FRAG_300ES, ['u_dstRectNdc', 'u_uvRect', 'u_src']);
+    this.progBlit = compileProgram(gl, BLIT_TILE_VERT_300ES, BLIT_TILE_FRAG_300ES, ['u_dstRectNdc', 'u_uvRect', 'u_src', 'u_premultiply']);
 
     const blendUniforms = [
       'u_src',
@@ -395,6 +435,7 @@ export class WebGLTileCompositor {
 
     gl.useProgram(this.progBlit.program);
     gl.uniform1i(this.progBlit.uniforms.u_src, 0);
+    gl.uniform1i(this.progBlit.uniforms.u_premultiply, this.premultiplyOutput ? 1 : 0);
 
     for (const prog of [this.progBlend2D, this.progBlendArray]) {
       gl.useProgram(prog.program);
@@ -421,7 +462,7 @@ export class WebGLTileCompositor {
     this.freeR8Tiles = [];
     this.strokeMaskCache.clear();
     this.floatLiftCache.clear();
-    this.cachedFloatImage = undefined;
+    this.cachedFloatImages.clear();
     this.patchTileCache.clear();
     this.gpuCache.onContextLost();
     this.options?.onContextLost?.();
@@ -564,7 +605,26 @@ export class WebGLTileCompositor {
         baseSlot = this.gpuCache.ensureSlot(baseTileId, pinnedIds);
       }
 
-      const useArrayProg = baseSlot?.mode === 'array-atlas';
+      let strokeTex: WebGLTexture | null = null;
+      let clipTex: WebGLTexture | null = null;
+      if (strokeRawMask && stroke) {
+        strokeTex = this.ensureStrokeMaskTexture(stroke, key, strokeRawMask);
+        if (stroke.selectionMask) {
+          const selId = stroke.selectionMask.tiles.get(key);
+          const selSlot = selId ? this.gpuCache.ensureSlot(selId, pinnedIds) : undefined;
+          clipTex = selSlot?.texture ?? null;
+        }
+      }
+
+      let floatTex: WebGLTexture | null = null;
+      let liftTex: WebGLTexture | null = null;
+      if (isFloatTarget && floatOv) {
+        floatTex = this.ensureFloatingImageTexture(floatOv);
+        const liftRaw = floatOv.getLiftedMaskTiles().get(key);
+        liftTex = liftRaw ? this.ensureFloatLiftTexture(floatOv.moveId, key, liftRaw) : null;
+      }
+
+      const useArrayProg = !patchTex && baseSlot?.mode === 'array-atlas';
       const blendProg = useArrayProg ? this.progBlendArray : this.progBlend2D;
       gl.useProgram(blendProg.program);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, back, 0);
@@ -596,8 +656,7 @@ export class WebGLTileCompositor {
       gl.uniform1f(blendProg.uniforms.u_opacity, layer.opacity);
       gl.uniform1i(blendProg.uniforms.u_blendMode, blendModeToIndex(layer.blendMode));
 
-      if (strokeRawMask && stroke) {
-        const strokeTex = this.ensureStrokeMaskTexture(stroke, key, strokeRawMask);
+      if (strokeTex && stroke) {
         gl.uniform1i(blendProg.uniforms.u_hasStrokeMask, 1);
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, strokeTex);
@@ -610,12 +669,6 @@ export class WebGLTileCompositor {
         );
         gl.uniform1f(blendProg.uniforms.u_strokeOpacity, stroke.style.opacity);
 
-        let clipTex: WebGLTexture | null = null;
-        if (stroke.selectionMask) {
-          const selId = stroke.selectionMask.tiles.get(key);
-          const selSlot = selId ? this.gpuCache.ensureSlot(selId, pinnedIds) : undefined;
-          clipTex = selSlot?.texture ?? null;
-        }
         gl.uniform1i(blendProg.uniforms.u_hasStrokeClip, clipTex ? 1 : 0);
         gl.activeTexture(gl.TEXTURE3);
         gl.bindTexture(gl.TEXTURE_2D, clipTex);
@@ -624,16 +677,13 @@ export class WebGLTileCompositor {
         gl.uniform1i(blendProg.uniforms.u_hasStrokeClip, 0);
       }
 
-      if (isFloatTarget && floatOv) {
-        const floatTex = this.ensureFloatingImageTexture(floatOv);
+      if (floatTex && floatOv) {
         gl.uniform1i(blendProg.uniforms.u_hasFloating, 1);
         gl.uniform2f(blendProg.uniforms.u_tileOrigin, originX, originY);
         gl.uniform4f(blendProg.uniforms.u_floatRect, floatDx, floatDy, floatOv.floatingSize.width, floatOv.floatingSize.height);
         gl.activeTexture(gl.TEXTURE4);
         gl.bindTexture(gl.TEXTURE_2D, floatTex);
 
-        const liftRaw = floatOv.getLiftedMaskTiles().get(key);
-        const liftTex = liftRaw ? this.ensureFloatLiftTexture(floatOv.moveId, key, liftRaw) : null;
         gl.uniform1i(blendProg.uniforms.u_hasFloatLiftMask, liftTex ? 1 : 0);
         gl.activeTexture(gl.TEXTURE5);
         gl.bindTexture(gl.TEXTURE_2D, liftTex);
@@ -692,9 +742,11 @@ export class WebGLTileCompositor {
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TILE_SIZE, TILE_SIZE, gl.RED, gl.UNSIGNED_BYTE, rawMask);
     gl.bindTexture(gl.TEXTURE_2D, null);
+    this.frameOverlayUploads++;
 
     this.strokeMaskCache.set(cacheKey, {
       strokeId: stroke.strokeId,
+      tileKey: key,
       revision: rev,
       texture: tex,
     });
@@ -715,26 +767,27 @@ export class WebGLTileCompositor {
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TILE_SIZE, TILE_SIZE, gl.RED, gl.UNSIGNED_BYTE, rawMask);
     gl.bindTexture(gl.TEXTURE_2D, null);
+    this.frameOverlayUploads++;
 
     this.floatLiftCache.set(cacheKey, { moveId, texture: tex });
     return tex;
   }
 
   private ensureFloatingImageTexture(floatOv: FloatingMoveOverlayView): WebGLTexture {
-    if (this.cachedFloatImage && this.cachedFloatImage.moveId === floatOv.moveId) {
-      return this.cachedFloatImage.texture;
+    const existing = this.cachedFloatImages.get(floatOv.moveId);
+    if (existing) {
+      return existing.texture;
+    }
+
+    const w = Math.max(1, floatOv.floatingSize.width);
+    const h = Math.max(1, floatOv.floatingSize.height);
+    if (w > this.maxTextureSize || h > this.maxTextureSize) {
+      throw new Error(`WebGLTileCompositor: floating image (${w}x${h}) exceeds MAX_TEXTURE_SIZE (${this.maxTextureSize})`);
     }
 
     const gl = this.gl;
-    if (this.cachedFloatImage) {
-      gl.deleteTexture(this.cachedFloatImage.texture);
-      this.cachedFloatImage = undefined;
-    }
-
     const tex = gl.createTexture();
     if (!tex) throw new Error('WebGLTileCompositor: failed to allocate floating image texture');
-    const w = Math.max(1, floatOv.floatingSize.width);
-    const h = Math.max(1, floatOv.floatingSize.height);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -754,8 +807,9 @@ export class WebGLTileCompositor {
       floatOv.floatingPixels.byteLength >= w * h * 4 ? floatOv.floatingPixels : new Uint8Array(w * h * 4)
     );
     gl.bindTexture(gl.TEXTURE_2D, null);
+    this.frameOverlayUploads++;
 
-    this.cachedFloatImage = { moveId: floatOv.moveId, texture: tex };
+    this.cachedFloatImages.set(floatOv.moveId, { moveId: floatOv.moveId, texture: tex });
     return tex;
   }
 
@@ -773,9 +827,11 @@ export class WebGLTileCompositor {
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TILE_SIZE, TILE_SIZE, gl.RGBA, gl.UNSIGNED_BYTE, rawRgba);
     gl.bindTexture(gl.TEXTURE_2D, null);
+    this.frameOverlayUploads++;
 
     this.patchTileCache.set(cacheKey, {
       layerId,
+      tileKey: key,
       rawRef: rawRgba,
       texture: tex,
     });
@@ -783,12 +839,13 @@ export class WebGLTileCompositor {
   }
 
   private pruneOverlayCaches(overlays: IndexedOverlays): void {
-    const activeStrokeIds = new Set<string>();
-    for (const s of overlays.strokeByLayer.values()) activeStrokeIds.add(s.strokeId);
+    const activeStrokesById = new Map<string, StrokeOverlayView>();
+    for (const s of overlays.strokeByLayer.values()) activeStrokesById.set(s.strokeId, s);
 
     for (const [k, entry] of Array.from(this.strokeMaskCache.entries())) {
-      if (!activeStrokeIds.has(entry.strokeId)) {
-        this.freeR8Tiles.push(entry.texture);
+      const stroke = activeStrokesById.get(entry.strokeId);
+      if (!stroke || !stroke.getMaskTiles().has(entry.tileKey)) {
+        this.releaseR8Tile(entry.texture);
         this.strokeMaskCache.delete(k);
       }
     }
@@ -798,20 +855,23 @@ export class WebGLTileCompositor {
 
     for (const [k, entry] of Array.from(this.floatLiftCache.entries())) {
       if (!activeMoveIds.has(entry.moveId)) {
-        this.freeR8Tiles.push(entry.texture);
+        this.releaseR8Tile(entry.texture);
         this.floatLiftCache.delete(k);
       }
     }
-    if (this.cachedFloatImage && !activeMoveIds.has(this.cachedFloatImage.moveId)) {
-      if (!this.gl.isContextLost()) {
-        this.gl.deleteTexture(this.cachedFloatImage.texture);
+    for (const [moveId, entry] of Array.from(this.cachedFloatImages.entries())) {
+      if (!activeMoveIds.has(moveId)) {
+        if (!this.gl.isContextLost()) {
+          this.gl.deleteTexture(entry.texture);
+        }
+        this.cachedFloatImages.delete(moveId);
       }
-      this.cachedFloatImage = undefined;
     }
 
     for (const [k, entry] of Array.from(this.patchTileCache.entries())) {
-      if (!overlays.patchByLayer.has(entry.layerId)) {
-        this.freeRgbaTiles.push(entry.texture);
+      const patch = overlays.patchByLayer.get(entry.layerId);
+      if (!patch || !patch.tiles.get(entry.tileKey)) {
+        this.releaseRgbaTile(entry.texture);
         this.patchTileCache.delete(k);
       }
     }
@@ -819,26 +879,62 @@ export class WebGLTileCompositor {
 
   private releaseAllOverlayCaches(): void {
     for (const entry of this.strokeMaskCache.values()) {
-      this.freeR8Tiles.push(entry.texture);
+      this.releaseR8Tile(entry.texture);
     }
     this.strokeMaskCache.clear();
 
     for (const entry of this.floatLiftCache.values()) {
-      this.freeR8Tiles.push(entry.texture);
+      this.releaseR8Tile(entry.texture);
     }
     this.floatLiftCache.clear();
 
-    if (this.cachedFloatImage) {
-      if (!this.gl.isContextLost()) {
-        this.gl.deleteTexture(this.cachedFloatImage.texture);
+    if (!this.gl.isContextLost()) {
+      for (const entry of this.cachedFloatImages.values()) {
+        this.gl.deleteTexture(entry.texture);
       }
-      this.cachedFloatImage = undefined;
     }
+    this.cachedFloatImages.clear();
 
     for (const entry of this.patchTileCache.values()) {
-      this.freeRgbaTiles.push(entry.texture);
+      this.releaseRgbaTile(entry.texture);
     }
     this.patchTileCache.clear();
+  }
+
+  private evictCompositeCacheIfNeeded(keepKey: TileKey): void {
+    if (this.compositeCache.size < this.maxCompositeTiles) return;
+    let oldestKey: TileKey | undefined;
+    let oldestSeq = Number.POSITIVE_INFINITY;
+    for (const [k, entry] of this.compositeCache.entries()) {
+      if (k === keepKey) continue;
+      if (entry.lastUsedSeq < oldestSeq) {
+        oldestSeq = entry.lastUsedSeq;
+        oldestKey = k;
+      }
+    }
+    if (oldestKey !== undefined) {
+      const victim = this.compositeCache.get(oldestKey);
+      if (victim) {
+        this.releaseRgbaTile(victim.texture);
+      }
+      this.compositeCache.delete(oldestKey);
+    }
+  }
+
+  private releaseRgbaTile(tex: WebGLTexture): void {
+    if (this.freeRgbaTiles.length < MAX_FREE_TILE_POOL) {
+      this.freeRgbaTiles.push(tex);
+    } else if (!this.gl.isContextLost()) {
+      this.gl.deleteTexture(tex);
+    }
+  }
+
+  private releaseR8Tile(tex: WebGLTexture): void {
+    if (this.freeR8Tiles.length < MAX_FREE_TILE_POOL) {
+      this.freeR8Tiles.push(tex);
+    } else if (!this.gl.isContextLost()) {
+      this.gl.deleteTexture(tex);
+    }
   }
 
   private getPatchBufferId(buf: Uint8Array): number {
@@ -899,18 +995,24 @@ export class WebGLTileCompositor {
   }
 }
 
+const MAX_FREE_TILE_POOL = 128;
+
 interface CachedProgram {
   readonly program: WebGLProgram;
   readonly uniforms: Record<string, WebGLUniformLocation | null>;
 }
 
 interface CompositeCacheEntry {
+  readonly tx: number;
+  readonly ty: number;
   signature: string;
   texture: WebGLTexture;
+  lastUsedSeq: number;
 }
 
 interface CachedStrokeMaskTile {
   readonly strokeId: string;
+  readonly tileKey: TileKey;
   readonly revision: number;
   readonly texture: WebGLTexture;
 }
@@ -927,6 +1029,7 @@ interface CachedFloatingImage {
 
 interface CachedPatchTile {
   readonly layerId: string;
+  readonly tileKey: TileKey;
   readonly rawRef: Uint8Array;
   readonly texture: WebGLTexture;
 }

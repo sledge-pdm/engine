@@ -585,10 +585,10 @@ function clampAddSubtractFull(a: number, b: number, c: number): number {
 }
 
 function clampAddSubtractHalf(a: number, b: number): number {
-  const ca = clampByte(((a >>> 24) & 0xff) + ((((a >>> 24) & 0xff) - ((b >>> 24) & 0xff)) >> 1));
-  const cr = clampByte(((a >>> 16) & 0xff) + ((((a >>> 16) & 0xff) - ((b >>> 16) & 0xff)) >> 1));
-  const cg = clampByte(((a >>> 8) & 0xff) + ((((a >>> 8) & 0xff) - ((b >>> 8) & 0xff)) >> 1));
-  const cb = clampByte((a & 0xff) + (((a & 0xff) - (b & 0xff)) >> 1));
+  const ca = clampByte(((a >>> 24) & 0xff) + (((((a >>> 24) & 0xff) - ((b >>> 24) & 0xff)) / 2) | 0));
+  const cr = clampByte(((a >>> 16) & 0xff) + (((((a >>> 16) & 0xff) - ((b >>> 16) & 0xff)) / 2) | 0));
+  const cg = clampByte(((a >>> 8) & 0xff) + (((((a >>> 8) & 0xff) - ((b >>> 8) & 0xff)) / 2) | 0));
+  const cb = clampByte((a & 0xff) + ((((a & 0xff) - (b & 0xff)) / 2) | 0));
   return ((ca << 24) | (cr << 16) | (cg << 8) | cb) >>> 0;
 }
 

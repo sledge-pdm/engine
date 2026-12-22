@@ -21,6 +21,7 @@ export function composeLayersCpu(
   background: RGBA
 ): Uint8Array {
   const { width, height } = canvasSize;
+  if (width <= 0 || height <= 0) return new Uint8Array(0);
   const totalPx = width * height;
   const out = new Uint8Array(totalPx * 4);
 
@@ -52,9 +53,9 @@ export function composeLayersCpu(
 
 export function composeSceneCpu(scene: RenderScene, tiles: TileProvider, overlays?: readonly RenderOverlay[]): Uint8ClampedArray {
   const { width, height } = scene.canvasSize;
+  if (width <= 0 || height <= 0) return toUint8ClampedArray(new Uint8Array(0));
   const totalPx = width * height;
   const out = new Uint8Array(totalPx * 4);
-  if (width <= 0 || height <= 0) return toUint8ClampedArray(out);
 
   const bg = scene.background;
   if (bg[3] > 0 || bg[0] > 0 || bg[1] > 0 || bg[2] > 0) {

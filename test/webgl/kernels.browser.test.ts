@@ -2,42 +2,6 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { createEmptySurface, Stroke, TileStore, transparent, type BrushShape } from '../../src';
 import { WebGLTileCompositor } from '../../src/webgl';
 
-interface LoadedGolden {
-  readonly data: Uint8ClampedArray;
-  readonly width: number;
-  readonly height: number;
-}
-
-async function loadGoldenPng(url: URL): Promise<LoadedGolden> {
-  const res = await fetch(url);
-  if (!res.ok) {
-    throw new Error(`Failed to load golden PNG: ${url.href}`);
-  }
-  const blob = await res.blob();
-  const bitmap = await createImageBitmap(blob);
-  const canvas = document.createElement('canvas');
-  canvas.width = bitmap.width;
-  canvas.height = bitmap.height;
-  const ctx = canvas.getContext('2d')!;
-  ctx.drawImage(bitmap, 0, 0);
-  bitmap.close();
-  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  return { data: img.data, width: canvas.width, height: canvas.height };
-}
-
-function expectPixelsEqual(actual: Uint8ClampedArray, expected: Uint8ClampedArray, width: number): void {
-  expect(actual.length).toBe(expected.length);
-  for (let i = 0; i < actual.length; i++) {
-    if (actual[i] !== expected[i]) {
-      const px = Math.floor(i / 4);
-      const x = px % width;
-      const y = Math.floor(px / width);
-      const ch = ['R', 'G', 'B', 'A'][i & 3];
-      throw new Error(`Pixel mismatch at (${x},${y}) ${ch}: actual=${actual[i]}, expected=${expected[i]}`);
-    }
-  }
-}
-
 describe('Stroke + WebGLTileCompositor circle & square brush kernels (golden PNG parity)', () => {
   const tiles = new TileStore();
   const canvas = document.createElement('canvas');
@@ -176,3 +140,39 @@ describe('Stroke + WebGLTileCompositor circle & square brush kernels (golden PNG
     }
   });
 });
+
+interface LoadedGolden {
+  readonly data: Uint8ClampedArray;
+  readonly width: number;
+  readonly height: number;
+}
+
+async function loadGoldenPng(url: URL): Promise<LoadedGolden> {
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Failed to load golden PNG: ${url.href}`);
+  }
+  const blob = await res.blob();
+  const bitmap = await createImageBitmap(blob);
+  const canvas = document.createElement('canvas');
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const ctx = canvas.getContext('2d')!;
+  ctx.drawImage(bitmap, 0, 0);
+  bitmap.close();
+  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  return { data: img.data, width: canvas.width, height: canvas.height };
+}
+
+function expectPixelsEqual(actual: Uint8ClampedArray, expected: Uint8ClampedArray, width: number): void {
+  expect(actual.length).toBe(expected.length);
+  for (let i = 0; i < actual.length; i++) {
+    if (actual[i] !== expected[i]) {
+      const px = Math.floor(i / 4);
+      const x = px % width;
+      const y = Math.floor(px / width);
+      const ch = ['R', 'G', 'B', 'A'][i & 3];
+      throw new Error(`Pixel mismatch at (${x},${y}) ${ch}: actual=${actual[i]}, expected=${expected[i]}`);
+    }
+  }
+}

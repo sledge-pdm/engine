@@ -266,6 +266,7 @@ export interface ComposeStats {
   readonly tilesEvaluated: number;
   readonly tilesRecomposed: number;
   readonly tilesCacheHit: number;
+  readonly overlayUploads: number;
 }
 
 export type V3ChunkKind = 'tile-rgba8' | 'tile-r8' | 'blob' | (string & {});

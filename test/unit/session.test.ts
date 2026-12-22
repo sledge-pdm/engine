@@ -265,4 +265,46 @@ describe('ProjectSession sub-handle API, replaceRevisionId coalescing, Color Und
     project.history.clear();
     expect(project.history.discardCurrentRevision(project.history.currentId)).toBe(false);
   });
+
+  it('preserves tiles on resetWithLayers, rejects duplicate layer IDs, and GCs truncated redo branches', () => {
+    const project = new ProjectSession();
+    project.io.initNew({ width: 64, height: 64 });
+    const l1 = project.layers.activeId;
+
+    const painted = new Uint8Array(64 * 64 * 4);
+    painted.set([200, 40, 20, 255], 0);
+    project.layers.replaceRgba(l1, painted);
+    const savedSurface = project.layers.get(l1)!.surface;
+    expect(project.getStats().tileCount).toBe(1);
+
+    // Passing a surface from the same session into resetWithLayers must keep its tiles intact
+    project.io.resetWithLayers([{ id: 'kept', name: 'Kept', surface: savedSurface }], { width: 64, height: 64 });
+    expect(project.layers.readPixel('kept', 0, 0)).toEqual([200, 40, 20, 255]);
+
+    // Passing a surface referencing tiles missing from this session must fail explicitly
+    const other = new ProjectSession();
+    other.io.initNew({ width: 64, height: 64 });
+    const otherLayer = other.layers.activeId;
+    const otherRgba = new Uint8Array(64 * 64 * 4);
+    otherRgba.set([10, 20, 30, 255], 0);
+    other.layers.replaceRgba(otherLayer, otherRgba);
+    expect(() =>
+      project.io.resetWithLayers([{ id: 'bad', name: 'Bad', surface: other.layers.get(otherLayer)!.surface }], { width: 64, height: 64 })
+    ).toThrow(/missing tile/);
+
+    // Duplicate IDs on add / reorder must be rejected
+    expect(() => project.layers.add(0, { id: 'kept', name: 'Dup' })).toThrow(/duplicate layer id/);
+    const added = project.layers.add(0, { id: 'second', name: 'Second' });
+    expect(project.layers.reorder(['kept', 'kept'])).toBeUndefined();
+    expect(project.layers.list.map((l) => l.id)).toEqual([added.layer.id, 'kept']);
+
+    // Truncating a redo branch via a mayDropChunks:false commit (layers.add) must still GC dropped redo tiles
+    const redoRgba = new Uint8Array(64 * 64 * 4);
+    redoRgba.set([99, 88, 77, 255], 4);
+    project.layers.replaceRgba(added.layer.id, redoRgba);
+    expect(project.getStats().tileCount).toBe(2);
+    expect(project.history.undo()).toBe(true);
+    project.layers.add(0, { id: 'third', name: 'Third' });
+    expect(project.getStats().tileCount).toBe(1);
+  });
 });

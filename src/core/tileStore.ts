@@ -1,6 +1,6 @@
 import type { RGBA } from './color';
 import { gzipDeflate, gzipInflate } from './gzip';
-import { computeChunkIdSync } from './hash';
+import { computeFastChunkIdSync } from './hash';
 import {
   isBufferAllZero,
   isRgbaTileTransparent,
@@ -34,6 +34,8 @@ export interface TileStoreStats {
   readonly blobCount: number;
   readonly rawResidentTiles: number;
   readonly deflatedResidentTiles: number;
+  readonly rawBytes: number;
+  readonly deflatedBytes: number;
 }
 
 export class TileStore implements TileProvider {
@@ -71,28 +73,54 @@ export class TileStore implements TileProvider {
     if (rawBytes.byteLength !== expected) {
       throw new Error(`TileStore.registerTile(${format}): expected ${expected} bytes, got ${rawBytes.byteLength}`);
     }
-    const id = computeChunkIdSync(format, rawBytes);
-    if (!this.tiles.has(id)) {
-      this.tiles.set(id, {
-        id,
-        format,
-        raw: new Uint8Array(rawBytes),
-      });
+    const baseId = computeFastChunkIdSync(format, rawBytes);
+    let id = baseId;
+    let suffix = 0;
+    while (true) {
+      const existing = this.tiles.get(id);
+      if (!existing) {
+        this.tiles.set(id, {
+          id,
+          format,
+          raw: new Uint8Array(rawBytes),
+        });
+        return id;
+      }
+      if (existing.format === format) {
+        const existingRaw = this.getRawTile(id);
+        if (existingRaw && bytesEqualFast(existingRaw, rawBytes)) {
+          return id;
+        }
+      }
+      suffix++;
+      id = `${baseId}#${suffix}`;
     }
-    return id;
   }
 
   registerBlob(bytes: Uint8Array, codec: 'raw' | 'deflate' = 'raw'): BlobId {
-    const id = computeChunkIdSync('blob', bytes);
-    if (!this.blobs.has(id)) {
-      this.blobs.set(id, {
-        id,
-        codec,
-        rawSize: bytes.byteLength,
-        bytes: codec === 'deflate' ? gzipDeflate(bytes) : new Uint8Array(bytes),
-      });
+    const baseId = computeFastChunkIdSync('blob', bytes);
+    let id = baseId;
+    let suffix = 0;
+    while (true) {
+      const existing = this.blobs.get(id);
+      if (!existing) {
+        this.blobs.set(id, {
+          id,
+          codec,
+          rawSize: bytes.byteLength,
+          bytes: codec === 'deflate' ? gzipDeflate(bytes) : new Uint8Array(bytes),
+        });
+        return id;
+      }
+      if (existing.rawSize === bytes.byteLength) {
+        const existingBytes = this.getBlobBytes(id);
+        if (existingBytes && bytesEqualFast(existingBytes, bytes)) {
+          return id;
+        }
+      }
+      suffix++;
+      id = `${baseId}#${suffix}`;
     }
-    return id;
   }
 
   getBlobBytes(id: BlobId): Uint8Array | undefined {
@@ -404,15 +432,32 @@ export class TileStore implements TileProvider {
   getStats(): TileStoreStats {
     let rawResidentTiles = 0;
     let deflatedResidentTiles = 0;
+    let rawBytes = 0;
+    let deflatedBytes = 0;
     for (const rec of this.tiles.values()) {
-      if (rec.raw) rawResidentTiles++;
-      if (rec.deflated) deflatedResidentTiles++;
+      if (rec.raw) {
+        rawResidentTiles++;
+        rawBytes += rec.raw.byteLength;
+      }
+      if (rec.deflated) {
+        deflatedResidentTiles++;
+        deflatedBytes += rec.deflated.byteLength;
+      }
+    }
+    for (const blob of this.blobs.values()) {
+      if (blob.codec === 'deflate') {
+        deflatedBytes += blob.bytes.byteLength;
+      } else {
+        rawBytes += blob.bytes.byteLength;
+      }
     }
     return {
       tileCount: this.tiles.size,
       blobCount: this.blobs.size,
       rawResidentTiles,
       deflatedResidentTiles,
+      rawBytes,
+      deflatedBytes,
     };
   }
 }
@@ -433,4 +478,25 @@ interface BlobRecord {
 
 function expectedTileBytes(format: TileFormat): number {
   return format === 'rgba8' ? TILE_RGBA_BYTES : TILE_R8_BYTES;
+}
+
+function bytesEqualFast(a: Uint8Array, b: Uint8Array): boolean {
+  const len = a.byteLength;
+  if (len !== b.byteLength) return false;
+  if ((a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0) {
+    const wordCount = len >>> 2;
+    const wa = new Uint32Array(a.buffer, a.byteOffset, wordCount);
+    const wb = new Uint32Array(b.buffer, b.byteOffset, wordCount);
+    for (let i = 0; i < wordCount; i++) {
+      if (wa[i] !== wb[i]) return false;
+    }
+    for (let i = wordCount << 2; i < len; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+  for (let i = 0; i < len; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }

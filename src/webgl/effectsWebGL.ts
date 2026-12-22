@@ -114,11 +114,51 @@ interface CachedEffectProgram {
   readonly uniforms: Record<string, WebGLUniformLocation | null>;
 }
 
+export function disposeEffectGlContext(gl: WebGL2RenderingContext): void {
+  const ctx = EFFECT_CONTEXTS.get(gl);
+  if (!ctx) return;
+  EFFECT_CONTEXTS.delete(gl);
+
+  const canvas = gl.canvas;
+  if (ctx.onContextLost && canvas && 'removeEventListener' in canvas && typeof canvas.removeEventListener === 'function') {
+    canvas.removeEventListener('webglcontextlost', ctx.onContextLost);
+  }
+
+  if (!gl.isContextLost()) {
+    for (const prog of ctx.programs.values()) {
+      gl.deleteProgram(prog.program);
+    }
+    if (ctx.sheetSrcTex) gl.deleteTexture(ctx.sheetSrcTex);
+    if (ctx.sheetDstTex) gl.deleteTexture(ctx.sheetDstTex);
+    if (ctx.singleTileDstTex) gl.deleteTexture(ctx.singleTileDstTex);
+    if (ctx.blurPadTex) gl.deleteTexture(ctx.blurPadTex);
+    if (ctx.blurHorizTex) gl.deleteTexture(ctx.blurHorizTex);
+    if (ctx.remapSrcTex) gl.deleteTexture(ctx.remapSrcTex);
+    if (ctx.patchTex) gl.deleteTexture(ctx.patchTex);
+    gl.deleteFramebuffer(ctx.fbo);
+    gl.deleteVertexArray(ctx.vao);
+  }
+
+  ctx.programs.clear();
+  ctx.sheetSrcTex = undefined;
+  ctx.sheetDstTex = undefined;
+  ctx.sheetReadBuf = undefined;
+  ctx.singleTileDstTex = undefined;
+  ctx.singleTileReadBuf = undefined;
+  ctx.blurPadTex = undefined;
+  ctx.blurHorizTex = undefined;
+  ctx.blurPadScratch = undefined;
+  ctx.remapSrcTex = undefined;
+  ctx.remapScratch = undefined;
+  ctx.patchTex = undefined;
+}
+
 interface EffectGlContext {
   readonly gl: WebGL2RenderingContext;
   readonly vao: WebGLVertexArrayObject;
   readonly fbo: WebGLFramebuffer;
   readonly programs: Map<string, CachedEffectProgram>;
+  onContextLost?: () => void;
 
   sheetSrcTex?: WebGLTexture;
   sheetDstTex?: WebGLTexture;
@@ -170,15 +210,13 @@ function getOrCreateEffectContext(gl: WebGL2RenderingContext): EffectGlContext {
 
   const canvas = gl.canvas;
   if (canvas && 'addEventListener' in canvas && typeof canvas.addEventListener === 'function') {
-    canvas.addEventListener(
-      'webglcontextlost',
-      () => {
-        if (EFFECT_CONTEXTS.get(gl) === ctx) {
-          EFFECT_CONTEXTS.delete(gl);
-        }
-      },
-      { once: true }
-    );
+    const onContextLost = () => {
+      if (EFFECT_CONTEXTS.get(gl) === ctx) {
+        EFFECT_CONTEXTS.delete(gl);
+      }
+    };
+    ctx.onContextLost = onContextLost;
+    canvas.addEventListener('webglcontextlost', onContextLost, { once: true });
   }
   return ctx;
 }
@@ -188,7 +226,10 @@ function getProgram(ctx: EffectGlContext, key: string, fsSrc: string, uniformNam
   if (existing) return existing;
 
   const { gl } = ctx;
-  const vs = gl.createShader(gl.VERTEX_SHADER)!;
+  const vs = gl.createShader(gl.VERTEX_SHADER);
+  if (!vs) {
+    throw new Error(`Effect VS allocation failed (${key})`);
+  }
   gl.shaderSource(vs, VERTEXLESS_QUAD_VERT_300ES);
   gl.compileShader(vs);
   if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
@@ -197,7 +238,11 @@ function getProgram(ctx: EffectGlContext, key: string, fsSrc: string, uniformNam
     throw new Error(`Effect VS compile error: ${log}`);
   }
 
-  const fs = gl.createShader(gl.FRAGMENT_SHADER)!;
+  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  if (!fs) {
+    gl.deleteShader(vs);
+    throw new Error(`Effect FS allocation failed (${key})`);
+  }
   gl.shaderSource(fs, fsSrc);
   gl.compileShader(fs);
   if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
@@ -207,7 +252,12 @@ function getProgram(ctx: EffectGlContext, key: string, fsSrc: string, uniformNam
     throw new Error(`Effect FS compile error (${key}): ${log}`);
   }
 
-  const program = gl.createProgram()!;
+  const program = gl.createProgram();
+  if (!program) {
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    throw new Error(`Effect program allocation failed (${key})`);
+  }
   gl.attachShader(program, vs);
   gl.attachShader(program, fs);
   gl.linkProgram(program);
@@ -735,7 +785,11 @@ function runTransferRoiWebGL(
   const { gl } = ctx;
   if (!ctx.patchTex || ctx.patchTexW < patchW || ctx.patchTexH < patchH) {
     if (ctx.patchTex) gl.deleteTexture(ctx.patchTex);
-    ctx.patchTex = gl.createTexture()!;
+    const createdPatchTex = gl.createTexture();
+    if (!createdPatchTex) {
+      throw new Error('EffectGlContext: failed to allocate patch texture');
+    }
+    ctx.patchTex = createdPatchTex;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, ctx.patchTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -832,9 +886,12 @@ function runTransferRoiWebGL(
           }
 
           const key = makeTileKey(tx, ty);
+          const baseId = surface.tiles.get(key);
+          const baseRaw = (baseId ? tiles.getRawTile(baseId) : undefined) ?? zeroTile;
+          if (bytesEqual(tileOut, baseRaw)) continue;
           if (!isRgbaTileTransparent(tileOut)) {
             outTiles.set(key, tileOut);
-          } else if (surface.tiles.has(key)) {
+          } else if (baseId) {
             outTiles.set(key, null);
           }
         }
@@ -954,4 +1011,12 @@ function clamp(v: number, min: number, max: number): number {
 
 function clampInt(v: number, min: number, max: number): number {
   return Math.round(clamp(v, min, max));
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }

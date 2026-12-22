@@ -14,7 +14,7 @@
 
 ### 2. CPU `TileStore` as Single Source of Truth
 
-- `TileStore` stores immutable 256x256 `rgba8` (262,144 B) and `r8` (65,536 B) tiles and binary image/thumbnail blobs addressed by `sha256` content IDs (`<format>:<hex>`), with on-demand gzip inflation and mark-and-sweep reachability garbage collection across the history timeline and named snapshots.
+- `TileStore` stores immutable 256x256 `rgba8` (262,144 B) and `r8` (65,536 B) tiles and binary image/thumbnail blobs addressed by synchronous 128-bit content IDs (`<format>:<hex>`, verified byte-for-byte on hash hit with `#<suffix>` disambiguation), with on-demand gzip inflation and mark-and-sweep reachability garbage collection across the history timeline and named snapshots.
 - Fully transparent RGBA tiles and all-zero R8 mask tiles are omitted from `SparseTileSurface.tiles`.
 - `WebGLTileCompositor` treats VRAM (`TEXTURE_2D_ARRAY` atlas pages for `rgba8` and pooled `TEXTURE_2D` textures for `r8`) strictly as an LRU cache backed by `TileProvider`. WebGL context loss discards GPU handles without data loss; subsequent `compose()` or `renderToRgba()` calls repopulate textures from `TileProvider`.
 
@@ -29,7 +29,7 @@
 
 ### 4. Tile/ROI-Localized WebGL Effects and Image Transfer
 
-- `applyEffectWebGL` and `transferImageWebGL` are exported as stateless functions caching shader programs and bounded scratch FBOs per `WebGL2RenderingContext` via `WeakMap`.
+- `applyEffectWebGL` and `transferImageWebGL` are exported as stateless functions caching shader programs and bounded scratch FBOs per `WebGL2RenderingContext` via `WeakMap` (released explicitly via `disposeEffectGlContext` and `WebGLTileCompositor.dispose()`).
 - Full-canvas scratch textures are avoided:
   - Point effects (`invert`, `grayscale`, `brightnessContrast`, `posterize`, `dithering`) process only populated tiles packed into bounded 4x4 tile sheets (up to 1024x1024 px per batch readback).
   - `gaussianBlur` runs a two-pass 1D separable kernel (`radius <= 64`) over per-tile padded neighborhoods (`(256 + 2r) x (256 + 2r)`).

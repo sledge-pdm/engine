@@ -507,7 +507,8 @@ export class ProjectSession {
       return cur.id;
     }
 
-    if (this.cursor < this.timeline.length - 1) {
+    const truncatedRedo = this.cursor < this.timeline.length - 1;
+    if (truncatedRedo) {
       this.timeline = this.timeline.slice(0, this.cursor + 1);
     }
 
@@ -530,7 +531,7 @@ export class ProjectSession {
     }
 
     this.ensureValidCursorRefs(nextState);
-    if (mayDropChunks || excess > 0) {
+    if (mayDropChunks || excess > 0 || truncatedRedo) {
       this.collectGarbage();
     }
     this.emit({
@@ -755,6 +756,9 @@ export class ProjectSession {
 
       add(index: number, props: LayerAddProps, options?: LayerAddOptions): { layer: Layer; revisionId: string } {
         const st = self.currentState();
+        if (props.id !== undefined && st.layers.some((l) => l.id === props.id)) {
+          throw new Error(`ProjectSession.layers.add: duplicate layer id "${props.id}"`);
+        }
         const surface = options?.initSurface
           ? options.initSurface
           : options?.initRgba
@@ -766,7 +770,7 @@ export class ProjectSession {
           name: props.name,
           kind: 'raster',
           visible: props.visible ?? true,
-          opacity: props.opacity ?? 1,
+          opacity: clamp01(props.opacity ?? 1),
           blendMode: props.blendMode ?? BlendMode.normal,
           surface,
         };
@@ -844,10 +848,14 @@ export class ProjectSession {
       reorder(afterOrder: readonly string[], options?: HistoryCommitOptions): string | undefined {
         const st = self.currentState();
         const byId = new Map(st.layers.map((l) => [l.id, l]));
+        const seen = new Set<string>();
         const nextLayers: Layer[] = [];
         for (const id of afterOrder) {
+          if (seen.has(id)) return undefined;
           const layer = byId.get(id);
-          if (layer) nextLayers.push(layer);
+          if (!layer) return undefined;
+          seen.add(id);
+          nextLayers.push(layer);
         }
         if (nextLayers.length !== st.layers.length) return undefined;
         if (nextLayers.every((l, i) => l.id === st.layers[i].id)) return undefined;
@@ -1814,7 +1822,6 @@ export class ProjectSession {
       },
 
       resetEmpty(canvasSize: Size2D = { width: 1024, height: 1024 }, options?: { background?: RGBA }): void {
-        self.tileStore.clear();
         const state = createEmptyProjectState(canvasSize, options?.background);
         self.timeline = [createInitialRevision(state, 'New Project')];
         self.cursor = 0;
@@ -1825,6 +1832,7 @@ export class ProjectSession {
         self.layerSelectionEnabled = false;
         self.selectedLayerIds = new Set<string>();
         self.selectedImageId = undefined;
+        self.collectGarbage();
         self.emit({
           kind: 'load',
           markDirty: false,
@@ -1839,7 +1847,6 @@ export class ProjectSession {
       },
 
       initNew(canvasSize: Size2D, options?: InitNewProjectOptions): void {
-        self.tileStore.clear();
         const firstLayer: Layer = {
           id: generateUuid(),
           name: options?.initialLayerName ?? 'layer 1',
@@ -1865,6 +1872,7 @@ export class ProjectSession {
         self.layerSelectionEnabled = false;
         self.selectedLayerIds = new Set<string>();
         self.selectedImageId = undefined;
+        self.collectGarbage();
         self.emit({
           kind: 'load',
           markDirty: false,
@@ -1879,16 +1887,38 @@ export class ProjectSession {
       },
 
       resetWithLayers(layers: readonly ResetLayerInit[], canvasSize: Size2D, options?: { background?: RGBA; sledgeVersion?: string }): void {
-        self.tileStore.clear();
-        const builtLayers: Layer[] = layers.map((l) => ({
-          id: l.id ?? generateUuid(),
-          name: l.name,
-          kind: 'raster',
-          visible: l.visible ?? true,
-          opacity: l.opacity ?? 1,
-          blendMode: l.blendMode ?? BlendMode.normal,
-          surface: l.surface ? l.surface : l.rgba ? self.tileStore.tileizeRgba(l.rgba, canvasSize) : createEmptySurface('rgba8'),
-        }));
+        const seenIds = new Set<string>();
+        const builtLayers: Layer[] = layers.map((l) => {
+          const id = l.id ?? generateUuid();
+          if (seenIds.has(id)) {
+            throw new Error(`ProjectSession.io.resetWithLayers: duplicate layer id "${id}"`);
+          }
+          seenIds.add(id);
+
+          let surface: SparseTileSurface;
+          if (l.surface) {
+            for (const tileId of l.surface.tiles.values()) {
+              if (!self.tileStore.hasTile(tileId)) {
+                throw new Error(`ProjectSession.io.resetWithLayers: surface references missing tile "${tileId}"`);
+              }
+            }
+            surface = l.surface;
+          } else if (l.rgba) {
+            surface = self.tileStore.tileizeRgba(l.rgba, canvasSize);
+          } else {
+            surface = createEmptySurface('rgba8');
+          }
+
+          return {
+            id,
+            name: l.name,
+            kind: 'raster',
+            visible: l.visible ?? true,
+            opacity: clamp01(l.opacity ?? 1),
+            blendMode: l.blendMode ?? BlendMode.normal,
+            surface,
+          };
+        });
 
         const state: V3ProjectState = {
           canvasSize: { width: canvasSize.width, height: canvasSize.height },
@@ -1906,6 +1936,7 @@ export class ProjectSession {
         self.layerSelectionEnabled = false;
         self.selectedLayerIds = new Set<string>();
         self.selectedImageId = undefined;
+        self.collectGarbage();
         self.emit({
           kind: 'load',
           markDirty: false,
@@ -1921,7 +1952,6 @@ export class ProjectSession {
 
       load(loaded: LoadedSledgeProject): void {
         const { document: doc, chunks } = getLoadedProjectPayload(loaded);
-        self.tileStore.clear();
         for (const [id, chunk] of chunks.entries()) {
           self.tileStore.registerChunk(id, chunk);
         }
@@ -1943,6 +1973,7 @@ export class ProjectSession {
             : (currentState.layers[0]?.id ?? '');
         self.selectedLayerIds = new Set((doc.metadata.selectedLayerIds ?? []).filter((id) => validLayerIds.has(id)));
         self.layerSelectionEnabled = loaded.legacyHints?.selectionEnabled ?? self.selectedLayerIds.size > 0;
+        self.collectGarbage();
         self.selectedImageId =
           loaded.legacyHints?.selectedImageId && currentState.images.some((img) => img.id === loaded.legacyHints?.selectedImageId)
             ? loaded.legacyHints.selectedImageId
@@ -2069,6 +2100,7 @@ export class ProjectSession {
           return packed.bytes;
         } finally {
           self.activeExportPinSets.delete(exportPinSet);
+          self.collectGarbage();
         }
       },
     };
@@ -2126,4 +2158,8 @@ function checkAborted(signal?: CancelSignal): void {
     signal.throwIfAborted();
   }
   throw new Error('Operation aborted');
+}
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
 }

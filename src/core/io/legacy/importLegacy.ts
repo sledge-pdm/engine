@@ -1,7 +1,7 @@
 import { Packr } from 'msgpackr';
 import { hexWithSharpToRGBA, type RGBA } from '../../color';
 import { gzipDeflate } from '../../gzip';
-import { computeChunkIdSync, generateUuid } from '../../hash';
+import { computeFastChunkIdSync, generateUuid } from '../../hash';
 import { createEmptySurface, sliceR8ToTiles, sliceRgbaToTiles } from '../../tiles';
 import {
   TILE_R8_BYTES,
@@ -72,7 +72,7 @@ export async function importLegacyProject(source: Uint8Array | LegacyProjectBase
 const legacyPackr = new Packr({ useRecords: true, mapsAsObjects: false, moreTypes: true });
 
 function registerTileChunk(chunks: Map<string, V3ChunkPayload>, format: 'rgba8' | 'r8', rawTile: Uint8Array): string {
-  const id = computeChunkIdSync(format, rawTile);
+  const id = computeFastChunkIdSync(format, rawTile);
   if (!chunks.has(id)) {
     chunks.set(id, {
       kind: format === 'rgba8' ? 'tile-rgba8' : 'tile-r8',
@@ -85,7 +85,7 @@ function registerTileChunk(chunks: Map<string, V3ChunkPayload>, format: 'rgba8' 
 }
 
 function registerBlobChunk(chunks: Map<string, V3ChunkPayload>, rawBlob: Uint8Array, codec: 'deflate' | 'raw' = 'raw'): string {
-  const id = computeChunkIdSync('blob', rawBlob);
+  const id = computeFastChunkIdSync('blob', rawBlob);
   if (!chunks.has(id)) {
     chunks.set(id, {
       kind: 'blob',

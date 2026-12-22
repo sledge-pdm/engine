@@ -87,6 +87,90 @@ export function computeChunkIdSync(prefix: 'rgba8' | 'r8' | 'blob', data: Uint8A
   return `${prefix}:${bytesToHex(digest, 16)}`;
 }
 
+export function fastHash128HexSync(data: Uint8Array): string {
+  const byteLen = data.byteLength;
+  let h0 = (0x243f6a88 ^ byteLen) >>> 0;
+  let h1 = (0x85a308d3 ^ Math.imul(byteLen, HASH_P1)) >>> 0;
+  let h2 = (0x13198a2e ^ Math.imul(byteLen, HASH_P2)) >>> 0;
+  let h3 = (0x03707344 ^ Math.imul(byteLen, HASH_P3)) >>> 0;
+
+  let offset = 0;
+  if ((data.byteOffset & 3) === 0) {
+    const wordCount = byteLen >>> 2;
+    const words = new Uint32Array(data.buffer, data.byteOffset, wordCount);
+    const limit = wordCount & ~3;
+    let i = 0;
+    for (; i < limit; i += 4) {
+      h0 = Math.imul(h0 ^ Math.imul(words[i], HASH_P1), HASH_P2);
+      h0 = (h0 << 13) | (h0 >>> 19);
+      h1 = Math.imul(h1 ^ Math.imul(words[i + 1], HASH_P2), HASH_P3);
+      h1 = (h1 << 15) | (h1 >>> 17);
+      h2 = Math.imul(h2 ^ Math.imul(words[i + 2], HASH_P3), HASH_P4);
+      h2 = (h2 << 11) | (h2 >>> 21);
+      h3 = Math.imul(h3 ^ Math.imul(words[i + 3], HASH_P4), HASH_P1);
+      h3 = (h3 << 17) | (h3 >>> 15);
+    }
+    for (; i < wordCount; i++) {
+      const w = words[i];
+      const lane = i & 3;
+      if (lane === 0) {
+        h0 = Math.imul(h0 ^ Math.imul(w, HASH_P1), HASH_P2);
+        h0 = (h0 << 13) | (h0 >>> 19);
+      } else if (lane === 1) {
+        h1 = Math.imul(h1 ^ Math.imul(w, HASH_P2), HASH_P3);
+        h1 = (h1 << 15) | (h1 >>> 17);
+      } else if (lane === 2) {
+        h2 = Math.imul(h2 ^ Math.imul(w, HASH_P3), HASH_P4);
+        h2 = (h2 << 11) | (h2 >>> 21);
+      } else {
+        h3 = Math.imul(h3 ^ Math.imul(w, HASH_P4), HASH_P1);
+        h3 = (h3 << 17) | (h3 >>> 15);
+      }
+    }
+    offset = wordCount << 2;
+  } else {
+    const limit = byteLen & ~3;
+    for (; offset < limit; offset += 4) {
+      const w = (data[offset] | (data[offset + 1] << 8) | (data[offset + 2] << 16) | (data[offset + 3] << 24)) >>> 0;
+      const lane = (offset >>> 2) & 3;
+      if (lane === 0) {
+        h0 = Math.imul(h0 ^ Math.imul(w, HASH_P1), HASH_P2);
+        h0 = (h0 << 13) | (h0 >>> 19);
+      } else if (lane === 1) {
+        h1 = Math.imul(h1 ^ Math.imul(w, HASH_P2), HASH_P3);
+        h1 = (h1 << 15) | (h1 >>> 17);
+      } else if (lane === 2) {
+        h2 = Math.imul(h2 ^ Math.imul(w, HASH_P3), HASH_P4);
+        h2 = (h2 << 11) | (h2 >>> 21);
+      } else {
+        h3 = Math.imul(h3 ^ Math.imul(w, HASH_P4), HASH_P1);
+        h3 = (h3 << 17) | (h3 >>> 15);
+      }
+    }
+  }
+
+  for (; offset < byteLen; offset++) {
+    h3 = Math.imul(h3 ^ Math.imul(data[offset], HASH_P5), HASH_P1);
+    h3 = (h3 << 11) | (h3 >>> 21);
+  }
+
+  h0 = (h0 + h1 + h2 + h3) | 0;
+  h1 = (h1 + h0) | 0;
+  h2 = (h2 + h0) | 0;
+  h3 = (h3 + h0) | 0;
+
+  h0 = fmix32(h0);
+  h1 = fmix32(h1 ^ h0);
+  h2 = fmix32(h2 ^ h1);
+  h3 = fmix32(h3 ^ h2);
+
+  return h0.toString(16).padStart(8, '0') + h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0') + h3.toString(16).padStart(8, '0');
+}
+
+export function computeFastChunkIdSync(prefix: 'rgba8' | 'r8' | 'blob', data: Uint8Array): string {
+  return `${prefix}:${fastHash128HexSync(data)}`;
+}
+
 export async function computeChunkIdAsync(prefix: 'rgba8' | 'r8' | 'blob', data: Uint8Array): Promise<string> {
   const subtle = getSubtleCrypto();
   if (!subtle) {
@@ -135,6 +219,21 @@ function bytesToHex(bytes: Uint8Array, byteLimit: number): string {
     hex += bytes[i].toString(16).padStart(2, '0');
   }
   return hex;
+}
+
+const HASH_P1 = 0x9e3779b1;
+const HASH_P2 = 0x85ebca77;
+const HASH_P3 = 0xc2b2ae3d;
+const HASH_P4 = 0x27d4eb2f;
+const HASH_P5 = 0x165667b1;
+
+function fmix32(h: number): number {
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return h >>> 0;
 }
 
 const W = new Uint32Array(64);

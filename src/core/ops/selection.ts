@@ -81,10 +81,12 @@ export function fillRectMask(
 ): void {
   const w = width | 0;
   const h = height | 0;
-  const maxX = Math.min(w, startX + rectWidth);
-  const maxY = Math.min(h, startY + rectHeight);
-  for (let y = Math.max(0, startY); y < maxY; y++) {
-    for (let x = Math.max(0, startX); x < maxX; x++) {
+  const x0 = Math.max(0, Math.floor(startX));
+  const y0 = Math.max(0, Math.floor(startY));
+  const maxX = Math.min(w, Math.floor(startX + rectWidth));
+  const maxY = Math.min(h, Math.floor(startY + rectHeight));
+  for (let y = y0; y < maxY; y++) {
+    for (let x = x0; x < maxX; x++) {
       const idx = y * w + x;
       if (idx >= 0 && idx < mask.length) {
         mask[idx] = 1;
@@ -263,7 +265,12 @@ export function selectColorRangeMask(
       continue;
     }
 
-    if (Math.abs(r - tr) <= normalizedThreshold && Math.abs(g - tg) <= normalizedThreshold && Math.abs(b - tb) <= normalizedThreshold) {
+    if (
+      Math.abs(r - tr) <= normalizedThreshold &&
+      Math.abs(g - tg) <= normalizedThreshold &&
+      Math.abs(b - tb) <= normalizedThreshold &&
+      Math.abs(a - ta) <= normalizedThreshold
+    ) {
       mask[i] = 1;
     }
   }
@@ -341,7 +348,7 @@ function colorsMatch(
   if (threshold === 0) {
     return c1r === c2r && c1g === c2g && c1b === c2b && c1a === c2a;
   }
-  return Math.abs(c1r - c2r) <= threshold && Math.abs(c1g - c2g) <= threshold && Math.abs(c1b - c2b) <= threshold;
+  return Math.abs(c1r - c2r) <= threshold && Math.abs(c1g - c2g) <= threshold && Math.abs(c1b - c2b) <= threshold && Math.abs(c1a - c2a) <= threshold;
 }
 
 function calculateLassoBounds(points: Float32Array): { minX: number; maxX: number; minY: number; maxY: number } {
@@ -427,7 +434,7 @@ function fillLassoScanlineNonzero(
   for (const [x, direction] of intersections) {
     if (winding !== 0) {
       const fillStart = Math.max(startX, Math.min(width, Math.floor(lastX)));
-      const fillEnd = Math.max(startX, Math.min(endX, Math.min(width, Math.floor(x))));
+      const fillEnd = Math.max(startX, Math.min(endX, Math.min(width, Math.ceil(x))));
       for (let fx = fillStart; fx < fillEnd; fx++) {
         mask[y * width + fx] = 1;
       }

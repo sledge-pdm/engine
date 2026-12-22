@@ -17,7 +17,7 @@ export function fillMaskArea(buffer: Uint8Array, mask: Uint8Array, fillColor: RG
       changed = true;
     }
   }
-  return changed || pixels > 0;
+  return changed;
 }
 
 export function scanlineFloodFill(
@@ -158,6 +158,8 @@ export function scanlineFloodFillWithMask(
   const tb = buffer[startIndex + 2] ?? 0;
   const ta = buffer[startIndex + 3] ?? 0;
 
+  if (!isAllowed(sx, sy)) return false;
+
   if (threshold === 255) {
     const pixels = width * height;
     for (let i = 0; i < pixels; i++) {
@@ -193,7 +195,7 @@ export function scanlineFloodFillWithMask(
     let left = x;
     let right = x;
 
-    while (left > 0 && isAllowed(left - 1, y)) {
+    while (left > 0 && !visited[y * width + (left - 1)] && isAllowed(left - 1, y)) {
       const li = (y * width + (left - 1)) * 4;
       if (colorsMatch(buffer[li], buffer[li + 1], buffer[li + 2], buffer[li + 3], tr, tg, tb, ta, threshold)) {
         left--;
@@ -203,7 +205,7 @@ export function scanlineFloodFillWithMask(
       }
     }
 
-    while (right + 1 < width && isAllowed(right + 1, y)) {
+    while (right + 1 < width && !visited[y * width + (right + 1)] && isAllowed(right + 1, y)) {
       const ri = (y * width + (right + 1)) * 4;
       if (colorsMatch(buffer[ri], buffer[ri + 1], buffer[ri + 2], buffer[ri + 3], tr, tg, tb, ta, threshold)) {
         right++;
@@ -264,5 +266,5 @@ function colorsMatch(
   if (threshold === 0) {
     return c1r === c2r && c1g === c2g && c1b === c2b && c1a === c2a;
   }
-  return Math.abs(c1r - c2r) <= threshold && Math.abs(c1g - c2g) <= threshold && Math.abs(c1b - c2b) <= threshold;
+  return Math.abs(c1r - c2r) <= threshold && Math.abs(c1g - c2g) <= threshold && Math.abs(c1b - c2b) <= threshold && Math.abs(c1a - c2a) <= threshold;
 }

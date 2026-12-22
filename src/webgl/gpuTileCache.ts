@@ -30,6 +30,7 @@ export class GpuTileCache {
   private readonly tiles: TileProvider;
   private readonly mode: GpuCacheMode;
   private readonly maxHotTiles: number;
+  private readonly maxHotR8Tiles: number;
   private readonly slotsPerPage: number;
 
   private readonly entries = new Map<TileId, CachedTileEntry>();
@@ -47,6 +48,7 @@ export class GpuTileCache {
     this.tiles = tiles;
     this.mode = options?.mode ?? 'array-atlas';
     this.maxHotTiles = Math.max(16, options?.maxHotTiles ?? 512);
+    this.maxHotR8Tiles = Math.max(32, Math.floor(this.maxHotTiles / 2));
     const maxArrayLayers = Number(gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS)) || 256;
     this.slotsPerPage = Math.min(options?.slotsPerPage ?? 64, Math.max(16, maxArrayLayers));
   }
@@ -72,9 +74,7 @@ export class GpuTileCache {
     const expected = format === 'rgba8' ? TILE_RGBA_BYTES : TILE_R8_BYTES;
     if (raw.byteLength < expected) return undefined;
 
-    if (format === 'rgba8') {
-      this.evictIfNeeded(pinnedIds);
-    }
+    this.evictIfNeeded(format, pinnedIds);
 
     const slot = this.acquireSlot(format);
     this.uploadRawToSlot(slot, raw);
@@ -113,7 +113,8 @@ export class GpuTileCache {
       else hotR8Tiles++;
     }
     const freePoolSlots =
-      this.mode === 'individual' ? this.freeIndividualRgba.length : this.atlasPages.reduce((sum, p) => sum + p.freeLayers.length, 0);
+      (this.mode === 'individual' ? this.freeIndividualRgba.length : this.atlasPages.reduce((sum, p) => sum + p.freeLayers.length, 0)) +
+      this.freeIndividualR8.length;
 
     return {
       hotRgbaTiles,
@@ -143,17 +144,18 @@ export class GpuTileCache {
     this.atlasPages = [];
   }
 
-  private evictIfNeeded(pinnedIds?: ReadonlySet<TileId>): void {
-    let hotRgba = 0;
+  private evictIfNeeded(format: TileFormat, pinnedIds?: ReadonlySet<TileId>): void {
+    const limit = format === 'rgba8' ? this.maxHotTiles : this.maxHotR8Tiles;
+    let hotCount = 0;
     for (const entry of this.entries.values()) {
-      if (entry.slot.format === 'rgba8') hotRgba++;
+      if (entry.slot.format === format) hotCount++;
     }
-    if (hotRgba < this.maxHotTiles) return;
+    if (hotCount < limit) return;
 
-    const needed = hotRgba - this.maxHotTiles + 1;
+    const needed = hotCount - limit + 1;
     const candidates: CachedTileEntry[] = [];
     for (const entry of this.entries.values()) {
-      if (entry.slot.format !== 'rgba8') continue;
+      if (entry.slot.format !== format) continue;
       if (pinnedIds?.has(entry.id)) continue;
       candidates.push(entry);
     }

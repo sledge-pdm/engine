@@ -25,8 +25,13 @@ precision highp float;
 in vec2 v_uv;
 out vec4 outColor;
 uniform sampler2D u_src;
+uniform int u_premultiply;
 void main() {
-  outColor = texture(u_src, v_uv);
+  vec4 c = texture(u_src, v_uv);
+  if (u_premultiply == 1) {
+    c.rgb *= c.a;
+  }
+  outColor = c;
 }
 `;
 
@@ -240,7 +245,7 @@ void main() {
     outColor = vec4(0.0);
     return;
   }
-  vec3 rgb = c.rgb * 255.0;
+  vec3 rgb = floor(c.rgb * 255.0 + 0.5);
   float bOff = (u_brightness / 100.0) * 255.0;
   float cFac = 1.0 + (u_contrast / 100.0);
   vec3 adjusted = floor(clamp((rgb - 127.5) * cFac + 127.5 + bOff, 0.0, 255.0));
@@ -391,7 +396,7 @@ void main() {
     acc += texelFetch(u_horiz, ivec2(p.x, baseY + i), 0) * u_weights[i + u_radius];
   }
   float outA = u_alphaMode == 1 ? acc.a : orig.a;
-  if (outA <= 0.0) {
+  if (outA < 0.5 / 255.0) {
     outColor = vec4(0.0);
     return;
   }

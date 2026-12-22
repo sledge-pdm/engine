@@ -6,8 +6,10 @@ import {
   blendModeToIndex,
   computeChunkIdAsync,
   computeChunkIdSync,
+  computeFastChunkIdSync,
   decodeProjectBytes,
   decodeWebpLosslessSync,
+  fastHash128HexSync,
   gzipDeflate,
   gzipInflate,
   hexToRGBA,
@@ -24,6 +26,7 @@ import {
   sliceRgbaToTiles,
   TILE_R8_BYTES,
   TILE_RGBA_BYTES,
+  TileStore,
   type V3ChunkPayload,
 } from '../../src';
 import type { LegacyProjectV0, LegacyProjectV1, LegacyProjectV2 } from '../../src/core/io/legacy/types';
@@ -50,6 +53,30 @@ describe('Core primitives: SHA-256, RGBA, BlendMode, and sparse 256px tiles', ()
     const asyncId = await computeChunkIdAsync('rgba8', tile);
     expect(asyncId).toBe(syncId);
     expect(syncId.startsWith('rgba8:')).toBe(true);
+  });
+
+  it('computes consistent fast 128-bit hashes across aligned and unaligned views and deduplicates tiles in TileStore', () => {
+    const raw = new Uint8Array(TILE_RGBA_BYTES);
+    for (let i = 0; i < raw.length; i++) raw[i] = (i * 131 + 7) & 255;
+
+    const padded = new Uint8Array(raw.length + 3);
+    padded.set(raw, 1);
+    const unaligned = padded.subarray(1, 1 + raw.length);
+
+    expect(fastHash128HexSync(unaligned)).toBe(fastHash128HexSync(raw));
+    expect(computeFastChunkIdSync('rgba8', raw).startsWith('rgba8:')).toBe(true);
+
+    const mutated = new Uint8Array(raw);
+    mutated[12345] ^= 1;
+    expect(fastHash128HexSync(mutated)).not.toBe(fastHash128HexSync(raw));
+
+    const store = new TileStore();
+    const id1 = store.registerTile(raw, 'rgba8');
+    const id2 = store.registerTile(new Uint8Array(raw), 'rgba8');
+    const id3 = store.registerTile(mutated, 'rgba8');
+    expect(id2).toBe(id1);
+    expect(id3).not.toBe(id1);
+    expect(store.getStats().tileCount).toBe(2);
   });
 
   it('preserves zero alpha in hexToRGBA / hexWithSharpToRGBA and roundtrips RGBAToHex', () => {

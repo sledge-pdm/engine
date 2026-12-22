@@ -190,6 +190,94 @@ describe('WebGLTileCompositor: Porter-Duff blend modes, live overlays, caching, 
       compositor.dispose();
     }
   });
+
+  it('premultiplies default framebuffer output when premultipliedAlpha is enabled while keeping renderToRgba straight-alpha', () => {
+    const project = new ProjectSession();
+    const size = { width: 16, height: 16 };
+    const buf = new Uint8Array(16 * 16 * 4);
+    for (let i = 0; i < 16 * 16; i++) {
+      buf.set([255, 128, 64, 128], i * 4);
+    }
+    project.io.resetWithLayers([{ id: 'l1', name: 'Semi', rgba: buf }], size, {
+      background: [0, 0, 0, 0],
+    });
+
+    const canvas = document.createElement('canvas');
+    const compositor = new WebGLTileCompositor(canvas, project.tiles);
+    try {
+      const scene = project.buildRenderScene();
+      const straight = compositor.renderToRgba(scene);
+      expect([straight[0], straight[1], straight[2], straight[3]]).toEqual([255, 128, 64, 128]);
+
+      compositor.compose(scene);
+      const gl = compositor.getGL();
+      const px = new Uint8Array(4);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      // 255 * (128/255) = 128, 128 * (128/255) ~= 64, 64 * (128/255) ~= 32
+      expect(Math.abs(px[0] - 128)).toBeLessThanOrEqual(1);
+      expect(Math.abs(px[1] - 64)).toBeLessThanOrEqual(1);
+      expect(Math.abs(px[2] - 32)).toBeLessThanOrEqual(1);
+      expect(px[3]).toBe(128);
+    } finally {
+      compositor.dispose();
+    }
+  });
+
+  it('does not clobber TEXTURE0 when uploading Stroke/selection overlays in individual cache mode or with LayerPatch', () => {
+    const project = new ProjectSession();
+    const size = { width: 32, height: 32 };
+    const baseBuf = new Uint8Array(32 * 32 * 4);
+    for (let i = 0; i < 32 * 32; i++) {
+      baseBuf.set([30, 120, 210, 255], i * 4);
+    }
+    project.io.resetWithLayers([{ id: 'l1', name: 'Base', rgba: baseBuf }], size, {
+      background: [0, 0, 0, 0],
+    });
+
+    const selMask = new Uint8Array(32 * 32);
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        selMask[y * 32 + x] = 1;
+      }
+    }
+    project.selection.set(selMask);
+
+    const stroke = new Stroke({
+      layerId: 'l1',
+      style: { shape: 'square', color: [250, 20, 40, 255], size: 4, opacity: 1 },
+      canvasSize: size,
+      selectionMask: project.selection.getSurface(),
+    });
+    stroke.stampPoint({ x: 8, y: 8 });
+
+    const canvas = document.createElement('canvas');
+    const compositor = new WebGLTileCompositor(canvas, project.tiles, { gpuCacheMode: 'individual' });
+    try {
+      const scene = project.buildRenderScene();
+      // Case 1: individual mode base tile + fresh Stroke + fresh selection clip texture
+      const gpuIndividual = compositor.renderToRgba(scene, { overlays: [stroke] });
+      const cpuIndividual = composeSceneCpu(scene, project.tiles, [stroke]);
+      expect(computeMaxAbsDiff(gpuIndividual, cpuIndividual)).toBeLessThanOrEqual(1);
+
+      // Case 2: LayerPatch (uses TEXTURE_2D on unit 0) + fresh Stroke with selection clip
+      const patch = applyEffectCpu('l1', project.layers.get('l1')!.surface, size, project.tiles, { kind: 'invert' });
+      const stroke2 = new Stroke({
+        layerId: 'l1',
+        style: { shape: 'circle', color: [10, 240, 60, 255], size: 5, opacity: 1 },
+        canvasSize: size,
+        selectionMask: project.selection.getSurface(),
+      });
+      stroke2.stampPoint({ x: 10, y: 10 });
+
+      const gpuPatch = compositor.renderToRgba(scene, { overlays: [patch, stroke2] });
+      const cpuPatch = composeSceneCpu(scene, project.tiles, [patch, stroke2]);
+      expect(computeMaxAbsDiff(gpuPatch, cpuPatch)).toBeLessThanOrEqual(1);
+      expect(compositor.getGL().getError()).toBe(0);
+    } finally {
+      compositor.dispose();
+    }
+  });
 });
 
 function computeMaxAbsDiff(a: Uint8ClampedArray, b: Uint8ClampedArray): number {

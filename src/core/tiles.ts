@@ -140,6 +140,7 @@ export function reassembleRgbaFromTiles(surface: SparseTileSurface, size: Size2D
   const out = new Uint8Array(size.width * size.height * 4);
   for (const [key, id] of surface.tiles.entries()) {
     const { tx, ty } = parseTileKey(key);
+    if (tx < 0 || ty < 0) continue;
     const originX = tx * TILE_SIZE;
     const originY = ty * TILE_SIZE;
     const copyW = Math.min(TILE_SIZE, size.width - originX);
@@ -166,6 +167,7 @@ export function reassembleR8FromTiles(
   const binarize = options?.binarizeToOne ?? false;
   for (const [key, id] of surface.tiles.entries()) {
     const { tx, ty } = parseTileKey(key);
+    if (tx < 0 || ty < 0) continue;
     const originX = tx * TILE_SIZE;
     const originY = ty * TILE_SIZE;
     const copyW = Math.min(TILE_SIZE, size.width - originX);

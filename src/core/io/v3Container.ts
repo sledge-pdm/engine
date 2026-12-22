@@ -214,7 +214,13 @@ export function readProjectV3Manifest(bytes: Uint8Array): {
   const chunkIndex = new Map<string, V3ChunkIndexEntry>();
   for (const tuple of rawManifest.chunkIndex ?? []) {
     const [id, kind, codec, offset, byteLength, rawSize] = tuple;
-    if (offset < 0 || byteLength < 0 || payloadBaseOffset + offset + byteLength > bytes.byteLength) {
+    if (
+      !Number.isSafeInteger(offset) ||
+      !Number.isSafeInteger(byteLength) ||
+      offset < 0 ||
+      byteLength < 0 ||
+      payloadBaseOffset + offset + byteLength > bytes.byteLength
+    ) {
       throw new Error(`readProjectV3Manifest: chunk "${id}" out of bounds`);
     }
     chunkIndex.set(id, { id, kind, codec, offset, byteLength, rawSize });

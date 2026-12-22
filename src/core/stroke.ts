@@ -138,6 +138,8 @@ export class Stroke implements StrokeOverlayView {
     const ty0 = Math.floor(bounds.y0 / TILE_SIZE);
     const tx1 = Math.floor((bounds.x1 - 1) / TILE_SIZE);
     const ty1 = Math.floor((bounds.y1 - 1) / TILE_SIZE);
+    const r = extent + 1e-6;
+    const rSq = r * r;
     let anyTouched = false;
 
     for (let ty = ty0; ty <= ty1; ty++) {
@@ -156,22 +158,69 @@ export class Stroke implements StrokeOverlayView {
         let tile = this.maskTiles.get(key);
         let tileModified = false;
 
-        for (let ly = ly0; ly < ly1; ly++) {
-          const fy = originY + ly + 0.5;
-          const dy = Math.abs(fy - center.y);
-          const rowOff = ly * TILE_SIZE;
-          for (let lx = lx0; lx < lx1; lx++) {
-            const fx = originX + lx + 0.5;
-            const dx = Math.abs(fx - center.x);
-            const inside = isSquare ? Math.max(dx, dy) <= extent + 1e-6 : Math.hypot(dx, dy) <= extent + 1e-6;
-            if (!inside) continue;
+        if (isSquare) {
+          let spanX0 = Math.max(lx0, Math.floor(center.x - r - originX - 0.5) - 1);
+          let spanX1 = Math.min(lx1, Math.ceil(center.x + r - originX - 0.5) + 2);
+          while (spanX0 < spanX1 && Math.abs(originX + spanX0 + 0.5 - center.x) > r) spanX0++;
+          while (spanX1 > spanX0 && Math.abs(originX + (spanX1 - 1) + 0.5 - center.x) > r) spanX1--;
+
+          if (spanX0 < spanX1) {
+            let spanY0 = Math.max(ly0, Math.floor(center.y - r - originY - 0.5) - 1);
+            let spanY1 = Math.min(ly1, Math.ceil(center.y + r - originY - 0.5) + 2);
+            while (spanY0 < spanY1 && Math.abs(originY + spanY0 + 0.5 - center.y) > r) spanY0++;
+            while (spanY1 > spanY0 && Math.abs(originY + (spanY1 - 1) + 0.5 - center.y) > r) spanY1--;
+
+            for (let ly = spanY0; ly < spanY1; ly++) {
+              const rowOff = ly * TILE_SIZE;
+              const start = rowOff + spanX0;
+              const end = rowOff + spanX1;
+              if (!tile) {
+                tile = new Uint8Array(TILE_R8_BYTES);
+                this.maskTiles.set(key, tile);
+                tile.fill(255, start, end);
+                tileModified = true;
+              } else if (tileModified) {
+                tile.fill(255, start, end);
+              } else {
+                for (let idx = start; idx < end; idx++) {
+                  if (tile[idx] !== 255) {
+                    tile.fill(255, idx, end);
+                    tileModified = true;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          for (let ly = ly0; ly < ly1; ly++) {
+            const dy = Math.abs(originY + ly + 0.5 - center.y);
+            if (dy > r) continue;
+            const halfW = Math.sqrt(Math.max(0, rSq - dy * dy));
+            let span0 = Math.max(lx0, Math.floor(center.x - halfW - originX - 0.5) - 1);
+            let span1 = Math.min(lx1, Math.ceil(center.x + halfW - originX - 0.5) + 2);
+            while (span0 < span1 && Math.hypot(Math.abs(originX + span0 + 0.5 - center.x), dy) > r) span0++;
+            while (span1 > span0 && Math.hypot(Math.abs(originX + (span1 - 1) + 0.5 - center.x), dy) > r) span1--;
+            if (span0 >= span1) continue;
+
+            const rowOff = ly * TILE_SIZE;
+            const start = rowOff + span0;
+            const end = rowOff + span1;
             if (!tile) {
               tile = new Uint8Array(TILE_R8_BYTES);
               this.maskTiles.set(key, tile);
-            }
-            if (tile[rowOff + lx] !== 255) {
-              tile[rowOff + lx] = 255;
+              tile.fill(255, start, end);
               tileModified = true;
+            } else if (tileModified) {
+              tile.fill(255, start, end);
+            } else {
+              for (let idx = start; idx < end; idx++) {
+                if (tile[idx] !== 255) {
+                  tile.fill(255, idx, end);
+                  tileModified = true;
+                  break;
+                }
+              }
             }
           }
         }
@@ -200,11 +249,15 @@ export class Stroke implements StrokeOverlayView {
     const segDx = p1.x - p0.x;
     const segDy = p1.y - p0.y;
     const segLenSq = segDx * segDx + segDy * segDy;
+    if (segLenSq === 0) {
+      this.stampPoint(from);
+      return;
+    }
     const segLen = Math.sqrt(segLenSq);
 
     let pad = extent + 1;
     if (isSquare) {
-      pad = (segLen > 0 ? extent * ((Math.abs(segDx) + Math.abs(segDy)) / segLen) : extent) + 2;
+      pad = extent * ((Math.abs(segDx) + Math.abs(segDy)) / segLen) + 2;
     }
 
     const bounds = clampPixelBounds(
@@ -222,6 +275,15 @@ export class Stroke implements StrokeOverlayView {
     const ty1 = Math.floor((bounds.y1 - 1) / TILE_SIZE);
     let anyTouched = false;
 
+    const r = extent + 1e-6;
+    const rSq = r * r;
+    const invDy = Math.abs(segDy) >= 1e-9 ? 1 / segDy : 0;
+    const invDx = Math.abs(segDx) >= 1e-9 ? 1 / segDx : 0;
+    const stripHalfX = r * segLen * Math.abs(invDy);
+    const minPx = Math.min(p0.x, p1.x);
+    const maxPx = Math.max(p0.x, p1.x);
+    const absDxGeDy = Math.abs(segDx) >= Math.abs(segDy);
+
     for (let ty = ty0; ty <= ty1; ty++) {
       for (let tx = tx0; tx <= tx1; tx++) {
         const key = makeTileKey(tx, ty);
@@ -238,22 +300,198 @@ export class Stroke implements StrokeOverlayView {
         let tile = this.maskTiles.get(key);
         let tileModified = false;
 
-        for (let ly = ly0; ly < ly1; ly++) {
-          const fy = originY + ly + 0.5;
-          const rowOff = ly * TILE_SIZE;
-          for (let lx = lx0; lx < lx1; lx++) {
-            const fx = originX + lx + 0.5;
-            const inside = isSquare
-              ? testSquareSegment(fx, fy, p0.x, p0.y, segDx, segDy, segLen, extent)
-              : testCircleSegment(fx, fy, p0.x, p0.y, segDx, segDy, segLenSq, extent);
-            if (!inside) continue;
+        if (!isSquare) {
+          for (let ly = ly0; ly < ly1; ly++) {
+            const fy = originY + ly + 0.5;
+            let minX = Infinity;
+            let maxX = -Infinity;
+
+            const dy0 = fy - p0.y;
+            if (Math.abs(dy0) <= r) {
+              const hw = Math.sqrt(Math.max(0, rSq - dy0 * dy0));
+              const a = p0.x - hw;
+              const b = p0.x + hw;
+              if (a < minX) minX = a;
+              if (b > maxX) maxX = b;
+            }
+
+            const dy1 = fy - p1.y;
+            if (Math.abs(dy1) <= r) {
+              const hw = Math.sqrt(Math.max(0, rSq - dy1 * dy1));
+              const a = p1.x - hw;
+              const b = p1.x + hw;
+              if (a < minX) minX = a;
+              if (b > maxX) maxX = b;
+            }
+
+            if (invDy === 0) {
+              if (Math.abs(dy0) <= r) {
+                if (minPx < minX) minX = minPx;
+                if (maxPx > maxX) maxX = maxPx;
+              }
+            } else {
+              const xMid = p0.x + dy0 * segDx * invDy;
+              const sx0 = xMid - stripHalfX;
+              const sx1 = xMid + stripHalfX;
+              if (invDx === 0) {
+                const t = dy0 * invDy;
+                if (t >= 0 && t <= 1) {
+                  if (sx0 < minX) minX = sx0;
+                  if (sx1 > maxX) maxX = sx1;
+                }
+              } else {
+                const txA = p0.x - dy0 * segDy * invDx;
+                const txB = p0.x + (segLenSq - dy0 * segDy) * invDx;
+                const lo = Math.max(sx0, txA < txB ? txA : txB);
+                const hi = Math.min(sx1, txA > txB ? txA : txB);
+                if (lo <= hi) {
+                  if (lo < minX) minX = lo;
+                  if (hi > maxX) maxX = hi;
+                }
+              }
+            }
+
+            if (minX > maxX) continue;
+
+            let span0 = Math.max(lx0, Math.floor(minX - originX - 0.5) - 1);
+            let span1 = Math.min(lx1, Math.ceil(maxX - originX - 0.5) + 2);
+            while (span0 < span1 && !testCircleSegment(originX + span0 + 0.5, fy, p0.x, p0.y, segDx, segDy, segLenSq, extent)) {
+              span0++;
+            }
+            while (span1 > span0 && !testCircleSegment(originX + (span1 - 1) + 0.5, fy, p0.x, p0.y, segDx, segDy, segLenSq, extent)) {
+              span1--;
+            }
+            if (span0 >= span1) continue;
+
+            const rowOff = ly * TILE_SIZE;
+            const start = rowOff + span0;
+            const end = rowOff + span1;
             if (!tile) {
               tile = new Uint8Array(TILE_R8_BYTES);
               this.maskTiles.set(key, tile);
-            }
-            if (tile[rowOff + lx] !== 255) {
-              tile[rowOff + lx] = 255;
+              tile.fill(255, start, end);
               tileModified = true;
+            } else if (tileModified) {
+              tile.fill(255, start, end);
+            } else {
+              for (let idx = start; idx < end; idx++) {
+                if (tile[idx] !== 255) {
+                  tile.fill(255, idx, end);
+                  tileModified = true;
+                  break;
+                }
+              }
+            }
+          }
+        } else if (extent <= 0) {
+          for (let ly = ly0; ly < ly1; ly++) {
+            const fy = originY + ly + 0.5;
+            let minX: number;
+            let maxX: number;
+
+            if (absDxGeDy) {
+              if (invDy === 0) {
+                const d = fy - p0.y;
+                if (d < -0.5 - 1e-6 || d >= 0.5 - 1e-6) continue;
+                minX = minPx;
+                maxX = maxPx;
+              } else {
+                const tA = (fy - p0.y - 0.5) * invDy;
+                const tB = (fy - p0.y + 0.5) * invDy;
+                const tMin = Math.max(0, tA < tB ? tA : tB);
+                const tMax = Math.min(1, tA > tB ? tA : tB);
+                if (tMin > tMax + 1e-6) continue;
+                const xA = p0.x + segDx * tMin;
+                const xB = p0.x + segDx * tMax;
+                minX = xA < xB ? xA : xB;
+                maxX = xA > xB ? xA : xB;
+              }
+            } else {
+              const t = (fy - p0.y) * invDy;
+              if (t < -1e-6 || t > 1 + 1e-6) continue;
+              const cx = p0.x + segDx * t;
+              minX = cx - 0.5;
+              maxX = cx + 0.5;
+            }
+
+            let span0 = Math.max(lx0, Math.floor(minX - originX - 0.5) - 1);
+            let span1 = Math.min(lx1, Math.ceil(maxX - originX - 0.5) + 2);
+            while (span0 < span1 && !testSquareSegment(originX + span0 + 0.5, fy, p0.x, p0.y, segDx, segDy, segLen, extent)) {
+              span0++;
+            }
+            while (span1 > span0 && !testSquareSegment(originX + (span1 - 1) + 0.5, fy, p0.x, p0.y, segDx, segDy, segLen, extent)) {
+              span1--;
+            }
+            if (span0 >= span1) continue;
+
+            const rowOff = ly * TILE_SIZE;
+            const start = rowOff + span0;
+            const end = rowOff + span1;
+            if (!tile) {
+              tile = new Uint8Array(TILE_R8_BYTES);
+              this.maskTiles.set(key, tile);
+              tile.fill(255, start, end);
+              tileModified = true;
+            } else if (tileModified) {
+              tile.fill(255, start, end);
+            } else {
+              for (let idx = start; idx < end; idx++) {
+                if (tile[idx] !== 255) {
+                  tile.fill(255, idx, end);
+                  tileModified = true;
+                  break;
+                }
+              }
+            }
+          }
+        } else {
+          const half = extent;
+          for (let ly = ly0; ly < ly1; ly++) {
+            const fy = originY + ly + 0.5;
+            let tMinY = 0;
+            let tMaxY = 1;
+            if (Math.abs(segDy) < 1e-6) {
+              if (Math.abs(fy - p0.y) > half + 1e-6) continue;
+            } else {
+              const tA = (fy - half - p0.y) * invDy;
+              const tB = (fy + half - p0.y) * invDy;
+              tMinY = Math.max(0, tA < tB ? tA : tB);
+              tMaxY = Math.min(1, tA > tB ? tA : tB);
+              if (tMinY > tMaxY + 1e-6) continue;
+            }
+            const xA = p0.x + segDx * tMinY;
+            const xB = p0.x + segDx * tMaxY;
+            const minX = (xA < xB ? xA : xB) - half;
+            const maxX = (xA > xB ? xA : xB) + half;
+
+            let span0 = Math.max(lx0, Math.floor(minX - originX - 0.5) - 1);
+            let span1 = Math.min(lx1, Math.ceil(maxX - originX - 0.5) + 2);
+            while (span0 < span1 && !testSquareSegment(originX + span0 + 0.5, fy, p0.x, p0.y, segDx, segDy, segLen, half)) {
+              span0++;
+            }
+            while (span1 > span0 && !testSquareSegment(originX + (span1 - 1) + 0.5, fy, p0.x, p0.y, segDx, segDy, segLen, half)) {
+              span1--;
+            }
+            if (span0 >= span1) continue;
+
+            const rowOff = ly * TILE_SIZE;
+            const start = rowOff + span0;
+            const end = rowOff + span1;
+            if (!tile) {
+              tile = new Uint8Array(TILE_R8_BYTES);
+              this.maskTiles.set(key, tile);
+              tile.fill(255, start, end);
+              tileModified = true;
+            } else if (tileModified) {
+              tile.fill(255, start, end);
+            } else {
+              for (let idx = start; idx < end; idx++) {
+                if (tile[idx] !== 255) {
+                  tile.fill(255, idx, end);
+                  tileModified = true;
+                  break;
+                }
+              }
             }
           }
         }
@@ -278,6 +516,7 @@ export class Stroke implements StrokeOverlayView {
 
     const [cr, cg, cb, ca] = this.style.color;
     const opacity = clamp01(this.style.opacity);
+    const isFullOpacity = opacity === 1;
 
     for (const [key, strokeMask] of this.maskTiles.entries()) {
       const selTileId = this.selectionMask ? this.selectionMask.tiles.get(key) : undefined;
@@ -292,34 +531,70 @@ export class Stroke implements StrokeOverlayView {
       let modified = false;
       let hasVisible = false;
 
-      for (let i = 0; i < TILE_R8_BYTES; i++) {
-        const o = i * 4;
-        const m = strokeMask[i];
-        if (m === 0 || (selRaw && selRaw[i] === 0)) {
-          if (dst[o + 3] !== 0) hasVisible = true;
-          continue;
-        }
+      if (isFullOpacity && !selRaw) {
+        for (let i = 0; i < TILE_R8_BYTES; i++) {
+          const m = strokeMask[i];
+          const o = i << 2;
+          if (m === 0) {
+            if (!hasVisible && dst[o + 3] !== 0) hasVisible = true;
+            continue;
+          }
+          if (m === 255) {
+            if (dst[o] !== cr || dst[o + 1] !== cg || dst[o + 2] !== cb || dst[o + 3] !== ca) {
+              dst[o] = cr;
+              dst[o + 1] = cg;
+              dst[o + 2] = cb;
+              dst[o + 3] = ca;
+              modified = true;
+            }
+            if (ca !== 0) hasVisible = true;
+            continue;
+          }
 
-        const maskNorm = (m / 255) * (selRaw ? selRaw[i] / 255 : 1);
-        const t = opacity * maskNorm;
-        if (t <= 0) {
-          if (dst[o + 3] !== 0) hasVisible = true;
-          continue;
+          const t = m / 255;
+          const nr = clamp255(dst[o] + (cr - dst[o]) * t);
+          const ng = clamp255(dst[o + 1] + (cg - dst[o + 1]) * t);
+          const nb = clamp255(dst[o + 2] + (cb - dst[o + 2]) * t);
+          const na = clamp255(dst[o + 3] + (ca - dst[o + 3]) * t);
+          if (nr !== dst[o] || ng !== dst[o + 1] || nb !== dst[o + 2] || na !== dst[o + 3]) {
+            dst[o] = nr;
+            dst[o + 1] = ng;
+            dst[o + 2] = nb;
+            dst[o + 3] = na;
+            modified = true;
+          }
+          if (!hasVisible && dst[o + 3] !== 0) hasVisible = true;
         }
+      } else {
+        for (let i = 0; i < TILE_R8_BYTES; i++) {
+          const o = i << 2;
+          const m = strokeMask[i];
+          if (m === 0 || (selRaw && selRaw[i] === 0)) {
+            if (!hasVisible && dst[o + 3] !== 0) hasVisible = true;
+            continue;
+          }
 
-        const nr = clamp255(dst[o] + (cr - dst[o]) * t);
-        const ng = clamp255(dst[o + 1] + (cg - dst[o + 1]) * t);
-        const nb = clamp255(dst[o + 2] + (cb - dst[o + 2]) * t);
-        const na = clamp255(dst[o + 3] + (ca - dst[o + 3]) * t);
+          const maskNorm = (m / 255) * (selRaw ? selRaw[i] / 255 : 1);
+          const t = opacity * maskNorm;
+          if (t <= 0) {
+            if (!hasVisible && dst[o + 3] !== 0) hasVisible = true;
+            continue;
+          }
 
-        if (nr !== dst[o] || ng !== dst[o + 1] || nb !== dst[o + 2] || na !== dst[o + 3]) {
-          dst[o] = nr;
-          dst[o + 1] = ng;
-          dst[o + 2] = nb;
-          dst[o + 3] = na;
-          modified = true;
+          const nr = clamp255(dst[o] + (cr - dst[o]) * t);
+          const ng = clamp255(dst[o + 1] + (cg - dst[o + 1]) * t);
+          const nb = clamp255(dst[o + 2] + (cb - dst[o + 2]) * t);
+          const na = clamp255(dst[o + 3] + (ca - dst[o + 3]) * t);
+
+          if (nr !== dst[o] || ng !== dst[o + 1] || nb !== dst[o + 2] || na !== dst[o + 3]) {
+            dst[o] = nr;
+            dst[o + 1] = ng;
+            dst[o + 2] = nb;
+            dst[o + 3] = na;
+            modified = true;
+          }
+          if (!hasVisible && dst[o + 3] !== 0) hasVisible = true;
         }
-        if (dst[o + 3] !== 0) hasVisible = true;
       }
 
       if (modified) {

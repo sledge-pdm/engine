@@ -152,10 +152,11 @@ describe('Localized applyEffectWebGL and transferImageWebGL parity and sparsity'
     expect(gpuTx.tiles.size).toBeLessThanOrEqual(4);
     expect(Array.from(gpuTx.tiles.keys()).sort()).toEqual(Array.from(cpuTx.tiles.keys()).sort());
 
+    const baseRgba = project.layers.readRgba(layerId);
     const pGpu = new ProjectSession();
     const pCpu = new ProjectSession();
-    pGpu.io.resetWithLayers([{ id: layerId, name: 'L', surface: project.layers.get(layerId)!.surface }], size);
-    pCpu.io.resetWithLayers([{ id: layerId, name: 'L', surface: project.layers.get(layerId)!.surface }], size);
+    pGpu.io.resetWithLayers([{ id: layerId, name: 'L', rgba: baseRgba }], size);
+    pCpu.io.resetWithLayers([{ id: layerId, name: 'L', rgba: baseRgba }], size);
     pGpu.layers.applyPatch(gpuTx);
     pCpu.layers.applyPatch(cpuTx);
 

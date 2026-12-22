@@ -199,4 +199,202 @@ describe('CPU pixel, selection, stroke, and floatingMove operations', () => {
     const txSurface = tiles.applyTilePatch(s1, txPatch.tiles);
     expect(tiles.readPixel(txSurface, size, 12, 14)).toEqual([10, 90, 240, 255]);
   });
+
+  it('matches exact per-pixel reference for Stroke stampPoint and stampSegment across shapes, sizes, and angles', () => {
+    const canvasSize = { width: 320, height: 320 };
+
+    const align = (pt: { x: number; y: number }, size: number) =>
+      size % 2 === 0 ? { x: Math.round(pt.x), y: Math.round(pt.y) } : { x: Math.round(pt.x - 0.5) + 0.5, y: Math.round(pt.y - 0.5) + 0.5 };
+
+    const refPoint = (shape: 'circle' | 'square', size: number, pt: { x: number; y: number }) => {
+      const mask = new Uint8Array(canvasSize.width * canvasSize.height);
+      const isSq = shape === 'square';
+      const extent = isSq ? (size - 1) / 2 : size / 2;
+      const c = align(pt, size);
+      for (let y = 0; y < canvasSize.height; y++) {
+        const fy = y + 0.5;
+        const dy = Math.abs(fy - c.y);
+        for (let x = 0; x < canvasSize.width; x++) {
+          const fx = x + 0.5;
+          const dx = Math.abs(fx - c.x);
+          const inside = isSq ? Math.max(dx, dy) <= extent + 1e-6 : Math.hypot(dx, dy) <= extent + 1e-6;
+          if (inside) mask[y * canvasSize.width + x] = 255;
+        }
+      }
+      return mask;
+    };
+
+    const refSegment = (shape: 'circle' | 'square', size: number, from: { x: number; y: number }, to: { x: number; y: number }) => {
+      const mask = new Uint8Array(canvasSize.width * canvasSize.height);
+      const isSq = shape === 'square';
+      const extent = isSq ? (size - 1) / 2 : size / 2;
+      const p0 = align(from, size);
+      const p1 = align(to, size);
+      const dx = p1.x - p0.x;
+      const dy = p1.y - p0.y;
+      const lenSq = dx * dx + dy * dy;
+      const len = Math.sqrt(lenSq);
+      for (let y = 0; y < canvasSize.height; y++) {
+        const fy = y + 0.5;
+        for (let x = 0; x < canvasSize.width; x++) {
+          const fx = x + 0.5;
+          let inside = false;
+          if (!isSq) {
+            const rawT = lenSq > 0 ? ((fx - p0.x) * dx + (fy - p0.y) * dy) / lenSq : 0;
+            const t = rawT < 0 ? 0 : rawT > 1 ? 1 : rawT;
+            inside = Math.hypot(fx - (p0.x + dx * t), fy - (p0.y + dy * t)) <= extent + 1e-6;
+          } else if (len <= 0) {
+            inside = Math.max(Math.abs(fx - p0.x), Math.abs(fy - p0.y)) <= extent + 1e-6;
+          } else if (extent <= 0) {
+            if (Math.abs(dx) >= Math.abs(dy)) {
+              const t = (fx - p0.x) / dx;
+              if (t >= -1e-6 && t <= 1 + 1e-6) {
+                const d = fy - (p0.y + dy * t);
+                inside = d >= -0.5 - 1e-6 && d < 0.5 - 1e-6;
+              }
+            } else {
+              const t = (fy - p0.y) / dy;
+              if (t >= -1e-6 && t <= 1 + 1e-6) {
+                const d = fx - (p0.x + dx * t);
+                inside = d >= -0.5 - 1e-6 && d < 0.5 - 1e-6;
+              }
+            }
+          } else {
+            let tMin = 0;
+            let tMax = 1;
+            let ok = true;
+            if (Math.abs(dx) < 1e-6) {
+              if (Math.abs(fx - p0.x) > extent + 1e-6) ok = false;
+            } else {
+              let tx0 = (fx - extent - p0.x) / dx;
+              let tx1 = (fx + extent - p0.x) / dx;
+              if (tx0 > tx1) [tx0, tx1] = [tx1, tx0];
+              if (tx0 > tMin) tMin = tx0;
+              if (tx1 < tMax) tMax = tx1;
+            }
+            if (ok) {
+              if (Math.abs(dy) < 1e-6) {
+                if (Math.abs(fy - p0.y) > extent + 1e-6) ok = false;
+              } else {
+                let ty0 = (fy - extent - p0.y) / dy;
+                let ty1 = (fy + extent - p0.y) / dy;
+                if (ty0 > ty1) [ty0, ty1] = [ty1, ty0];
+                if (ty0 > tMin) tMin = ty0;
+                if (ty1 < tMax) tMax = ty1;
+              }
+            }
+            inside = ok && tMin <= tMax + 1e-6;
+          }
+          if (inside) mask[y * canvasSize.width + x] = 255;
+        }
+      }
+      return mask;
+    };
+
+    const readStrokeMask = (stroke: Stroke) => {
+      const out = new Uint8Array(canvasSize.width * canvasSize.height);
+      for (const [key, tile] of stroke.getMaskTiles().entries()) {
+        const [tx, ty] = key.split(',').map(Number);
+        const ox = tx * 256;
+        const oy = ty * 256;
+        const maxY = Math.min(256, canvasSize.height - oy);
+        const maxX = Math.min(256, canvasSize.width - ox);
+        for (let ly = 0; ly < maxY; ly++) {
+          out.set(tile.subarray(ly * 256, ly * 256 + maxX), (oy + ly) * canvasSize.width + ox);
+        }
+      }
+      return out;
+    };
+
+    const sizes = [1, 2, 3, 4, 7, 15, 24, 64, 100];
+    const segments: Array<[{ x: number; y: number }, { x: number; y: number }]> = [
+      [
+        { x: 120.3, y: 120.7 },
+        { x: 120.3, y: 120.7 },
+      ], // zero-length
+      [
+        { x: 60.2, y: 150.4 },
+        { x: 280.6, y: 150.4 },
+      ], // horizontal across tile seam
+      [
+        { x: 255.4, y: 40.2 },
+        { x: 255.4, y: 290.8 },
+      ], // vertical along tile seam
+      [
+        { x: 210.1, y: 210.9 },
+        { x: 290.7, y: 295.3 },
+      ], // diagonal across 4 tiles
+      [
+        { x: 280.4, y: 70.1 },
+        { x: 60.8, y: 130.6 },
+      ], // reverse shallow
+      [
+        { x: 180.5, y: 290.2 },
+        { x: 140.2, y: 20.8 },
+      ], // reverse steep
+      [
+        { x: -10, y: 10 },
+        { x: 40, y: 30 },
+      ], // clipped at canvas edge
+    ];
+
+    const expectMaskEqual = (actual: Uint8Array, expected: Uint8Array, label: string) => {
+      expect(actual.byteLength, label).toBe(expected.byteLength);
+      for (let i = 0; i < actual.byteLength; i++) {
+        if (actual[i] !== expected[i]) {
+          const x = i % canvasSize.width;
+          const y = Math.floor(i / canvasSize.width);
+          throw new Error(`${label}: mismatch at (${x},${y}) actual=${actual[i]} expected=${expected[i]}`);
+        }
+      }
+    };
+
+    for (const shape of ['circle', 'square'] as const) {
+      for (const size of sizes) {
+        const pt = { x: 254.6, y: 257.2 };
+        const sPt = new Stroke({ layerId: 'l1', style: { shape, color: [0, 0, 0, 255], size, opacity: 1 }, canvasSize });
+        sPt.stampPoint(pt);
+        const revAfterFirst = sPt.getRevision();
+        // Repeated identical stamp must not bump revision
+        sPt.stampPoint(pt);
+        expect(sPt.getRevision()).toBe(revAfterFirst);
+        expectMaskEqual(readStrokeMask(sPt), refPoint(shape, size, pt), `point ${shape} ${size}`);
+
+        for (let si = 0; si < segments.length; si++) {
+          const [from, to] = segments[si];
+          const sSeg = new Stroke({ layerId: 'l1', style: { shape, color: [0, 0, 0, 255], size, opacity: 1 }, canvasSize });
+          sSeg.stampSegment(from, to);
+          expectMaskEqual(readStrokeMask(sSeg), refSegment(shape, size, from, to), `seg[${si}] ${shape} ${size}`);
+        }
+      }
+    }
+  });
+
+  it('compares alpha channel when threshold > 0 in flood fill, auto-select, and color-range select, and returns false on no-op fillMaskArea', () => {
+    const w = 4;
+    const h = 1;
+    const rgba = new Uint8Array(w * h * 4);
+    // (0,0): opaque black, (1,0): transparent black, (2,0): semi-transparent black, (3,0): near-opaque black
+    rgba.set([0, 0, 0, 255], 0);
+    rgba.set([0, 0, 0, 0], 4);
+    rgba.set([0, 0, 0, 128], 8);
+    rgba.set([0, 0, 0, 250], 12);
+
+    const rangeMask = selectColorRangeMask(rgba, w, h, [0, 0, 0, 255], 10);
+    expect(Array.from(rangeMask)).toEqual([1, 0, 0, 1]);
+
+    const autoMask = autoSelectRegionMask(rgba, w, h, 0, 0, 10);
+    expect(Array.from(autoMask)).toEqual([1, 0, 0, 0]);
+
+    const fillBuf = new Uint8Array(rgba);
+    scanlineFloodFill(fillBuf, w, h, 0, 0, [255, 0, 0, 255], 10);
+    expect(Array.from(fillBuf.subarray(0, 4))).toEqual([255, 0, 0, 255]);
+    expect(Array.from(fillBuf.subarray(4, 8))).toEqual([0, 0, 0, 0]);
+
+    const emptyMask = new Uint8Array(w * h);
+    expect(fillMaskArea(fillBuf, emptyMask, [10, 20, 30, 255])).toBe(false);
+    const sameColorMask = new Uint8Array([1, 0, 0, 0]);
+    expect(fillMaskArea(fillBuf, sameColorMask, [255, 0, 0, 255])).toBe(false);
+    expect(fillMaskArea(fillBuf, sameColorMask, [0, 255, 0, 255])).toBe(true);
+  });
 });
