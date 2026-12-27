@@ -7,59 +7,82 @@ import {
   type ComposeOptions,
   type ComposeStats,
   type FloatingMoveOverlayView,
-  type LayerPatch,
   type RenderLayerSpec,
-  type RenderOverlay,
   type RenderScene,
   type StrokeOverlayView,
   type TileId,
   type TileKey,
   type TileProvider,
+  type ViewportFilterMode,
 } from '../core';
+import { CompositeTileCache, type CompositeCacheEntry } from './CompositeTileCache';
 import { disposeEffectGlContext } from './effectsWebGL';
+import {
+  compileProgram,
+  computeViewportBackdropColors,
+  computeVisibleCanvasRectFromTransform,
+  createIdentityViewport,
+  createMipmappedTileTexture,
+  intersectRects,
+  setGlTextureFilter,
+  type CachedProgram,
+} from './glUtils';
 import { GpuTileCache, type GpuCacheMode, type GpuSlotHandle, type GpuTileCacheStats } from './gpuTileCache';
-import { BLEND_2D_FRAG_300ES, BLEND_ARRAY_FRAG_300ES, BLIT_TILE_FRAG_300ES, BLIT_TILE_VERT_300ES, QUAD_VERT_300ES } from './shaders';
+import { indexOverlays, OverlayTextureCache, type IndexedOverlays } from './OverlayTextureCache';
+import {
+  BLEND_2D_FRAG_300ES,
+  BLEND_ARRAY_FRAG_300ES,
+  BLIT_VIEWPORT_FRAG_300ES,
+  QUAD_VERT_300ES,
+  VIEWPORT_BACKDROP_FRAG_300ES,
+  VIEWPORT_RECT_VERT_300ES,
+} from './shaders';
 
 export interface WebGLTileCompositorOptions {
   readonly gpuCacheMode?: GpuCacheMode;
   readonly maxHotTiles?: number;
+  readonly maxCompositeTiles?: number;
   readonly slotsPerPage?: number;
   readonly contextAttributes?: WebGLContextAttributes;
   readonly onContextLost?: () => void;
   readonly onContextRestored?: () => void;
 }
 
+interface BlitTileItem {
+  readonly tx: number;
+  readonly ty: number;
+  readonly texW: number;
+  readonly texH: number;
+  readonly texture: WebGLTexture;
+  readonly entry?: CompositeCacheEntry;
+  readonly isTransient: boolean;
+}
+
 export class WebGLTileCompositor {
   private readonly canvas: HTMLCanvasElement;
-  private readonly tiles: TileProvider;
   private readonly options?: WebGLTileCompositorOptions;
   private readonly gl: WebGL2RenderingContext;
   private readonly gpuCache: GpuTileCache;
+  private readonly compositeCache: CompositeTileCache;
+  private readonly overlayCache: OverlayTextureCache;
+
   private readonly maxTextureSize: number;
-  private readonly maxCompositeTiles: number;
+  private readonly maxViewportWidth: number;
+  private readonly maxViewportHeight: number;
   private readonly premultiplyOutput: boolean;
+  private readonly hasDepthBuffer: boolean;
+
+  private readonly camMat3 = new Float32Array(9);
 
   private fbo!: WebGLFramebuffer;
   private vao!: WebGLVertexArrayObject;
   private vbo!: WebGLBuffer;
   private pingPong!: [WebGLTexture, WebGLTexture];
 
-  private progBlit!: CachedProgram;
+  private progViewportBackdrop!: CachedProgram;
+  private progBlitViewport!: CachedProgram;
   private progBlend2D!: CachedProgram;
   private progBlendArray!: CachedProgram;
-
-  private readonly compositeCache = new Map<TileKey, CompositeCacheEntry>();
-  private compositeAccessSeq = 0;
-  private freeRgbaTiles: WebGLTexture[] = [];
-  private freeR8Tiles: WebGLTexture[] = [];
-
-  private readonly strokeMaskCache = new Map<string, CachedStrokeMaskTile>();
-  private readonly floatLiftCache = new Map<string, CachedFloatLiftTile>();
-  private readonly cachedFloatImages = new Map<string, CachedFloatingImage>();
-  private readonly patchTileCache = new Map<string, CachedPatchTile>();
-  private readonly patchBufferIds = new WeakMap<Uint8Array, number>();
-  private nextPatchBufferId = 1;
-  private frameOverlayUploads = 0;
 
   private contextLost = false;
   private disposed = false;
@@ -69,12 +92,11 @@ export class WebGLTileCompositor {
 
   constructor(canvas: HTMLCanvasElement, tiles: TileProvider, options?: WebGLTileCompositorOptions) {
     this.canvas = canvas;
-    this.tiles = tiles;
     this.options = options;
 
     const requestedPremultiply = options?.contextAttributes?.premultipliedAlpha ?? true;
     const gl = canvas.getContext('webgl2', {
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
       antialias: false,
       alpha: true,
       premultipliedAlpha: requestedPremultiply,
@@ -85,15 +107,27 @@ export class WebGLTileCompositor {
       throw new Error('WebGLTileCompositor: WebGL2 is not available');
     }
     this.gl = gl;
-    this.premultiplyOutput = gl.getContextAttributes()?.premultipliedAlpha ?? requestedPremultiply;
+
+    const actualAttrs = gl.getContextAttributes();
+    this.premultiplyOutput = actualAttrs?.premultipliedAlpha ?? requestedPremultiply;
+    this.hasDepthBuffer = Boolean(actualAttrs?.depth);
+
     this.maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 4096;
-    this.maxCompositeTiles = Math.max(128, options?.maxHotTiles ?? 512);
+    const maxRb = Number(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)) || this.maxTextureSize;
+    const maxVpDims = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array | number[] | null;
+    this.maxViewportWidth = Math.min(this.maxTextureSize, maxRb, Number(maxVpDims?.[0]) || this.maxTextureSize);
+    this.maxViewportHeight = Math.min(this.maxTextureSize, maxRb, Number(maxVpDims?.[1]) || this.maxTextureSize);
+
+    const maxHotTiles = options?.maxHotTiles ?? 512;
+    const maxCompositeTiles = options?.maxCompositeTiles ?? Math.max(128, maxHotTiles);
 
     this.gpuCache = new GpuTileCache(gl, tiles, {
       mode: options?.gpuCacheMode ?? 'array-atlas',
-      maxHotTiles: options?.maxHotTiles ?? 512,
+      maxHotTiles,
       slotsPerPage: options?.slotsPerPage ?? 64,
     });
+    this.compositeCache = new CompositeTileCache(gl, maxCompositeTiles);
+    this.overlayCache = new OverlayTextureCache(gl, this.maxTextureSize);
 
     this.initGlResources();
 
@@ -129,29 +163,22 @@ export class WebGLTileCompositor {
     return this.gpuCache.getStats();
   }
 
-  resize(width: number, height: number): void {
-    const w = Math.max(1, Math.floor(width));
-    const h = Math.max(1, Math.floor(height));
+  resizeViewport(pixelWidth: number, pixelHeight: number): void {
+    const w = Math.max(1, Math.min(this.maxViewportWidth, Math.round(pixelWidth)));
+    const h = Math.max(1, Math.min(this.maxViewportHeight, Math.round(pixelHeight)));
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
-      const maxTx = Math.ceil(w / TILE_SIZE) - 1;
-      const maxTy = Math.ceil(h / TILE_SIZE) - 1;
-      for (const [key, entry] of Array.from(this.compositeCache.entries())) {
-        if (entry.tx > maxTx || entry.ty > maxTy) {
-          this.releaseRgbaTile(entry.texture);
-          this.compositeCache.delete(key);
-        }
-      }
     }
   }
 
+  resize(width: number, height: number): void {
+    this.resizeViewport(width, height);
+  }
+
   invalidateCache(): void {
-    for (const entry of this.compositeCache.values()) {
-      this.releaseRgbaTile(entry.texture);
-    }
-    this.compositeCache.clear();
-    this.releaseAllOverlayCaches();
+    this.compositeCache.invalidate();
+    this.overlayCache.releaseAll();
   }
 
   invalidateTileCache(): void {
@@ -168,124 +195,285 @@ export class WebGLTileCompositor {
     if (width <= 0 || height <= 0) {
       return { drawCalls: 0, tilesEvaluated: 0, tilesRecomposed: 0, tilesCacheHit: 0, overlayUploads: 0 };
     }
-    this.resize(width, height);
-    this.frameOverlayUploads = 0;
+
+    const viewport = options?.viewport ?? createIdentityViewport(scene.canvasSize);
+    const pixelW = Math.max(1, Math.round(viewport.pixelWidth));
+    const pixelH = Math.max(1, Math.round(viewport.pixelHeight));
+    const cssW = Math.max(1e-6, viewport.cssWidth);
+    const cssH = Math.max(1e-6, viewport.cssHeight);
+
+    this.resizeViewport(pixelW, pixelH);
+    this.overlayCache.resetFrameUploads();
 
     const gl = this.gl;
     const useCache = options?.useCompositeCache ?? true;
     const overlays = indexOverlays(options?.overlays);
-    this.pruneOverlayCaches(overlays);
+    this.overlayCache.prune(overlays);
 
-    const vis = options?.visibleRect ?? { x: 0, y: 0, width, height };
-    const hasVisibleArea = vis.width > 0 && vis.height > 0;
+    const bottomToTop = collectVisibleBottomToTop(scene.layers);
+    const sceneUnchanged = useCache && this.compositeCache.beginFrame(scene, bottomToTop, overlays.hasAny);
+
+    const visFromCamera = computeVisibleCanvasRectFromTransform(viewport.transform, cssW, cssH, width, height);
+    const vis = intersectRects(visFromCamera, options?.visibleRect);
+
+    const drawW = gl.drawingBufferWidth || pixelW;
+    const drawH = gl.drawingBufferHeight || pixelH;
+
+    if (!vis || vis.width <= 0 || vis.height <= 0) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.disable(gl.DEPTH_TEST);
+      gl.viewport(0, 0, drawW, drawH);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      this.unbindAllTextureUnits();
+      gl.bindVertexArray(null);
+      return { drawCalls: 0, tilesEvaluated: 0, tilesRecomposed: 0, tilesCacheHit: 0, overlayUploads: this.overlayCache.getFrameUploads() };
+    }
+
     const maxTx = Math.ceil(width / TILE_SIZE) - 1;
     const maxTy = Math.ceil(height / TILE_SIZE) - 1;
     const tx0 = Math.max(0, Math.floor(vis.x / TILE_SIZE));
     const ty0 = Math.max(0, Math.floor(vis.y / TILE_SIZE));
-    const tx1 = hasVisibleArea ? Math.min(maxTx, Math.ceil((vis.x + vis.width) / TILE_SIZE) - 1) : -1;
-    const ty1 = hasVisibleArea ? Math.min(maxTy, Math.ceil((vis.y + vis.height) / TILE_SIZE) - 1) : -1;
-
-    const bottomToTop = collectVisibleBottomToTop(scene.layers);
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.disable(gl.BLEND);
-    gl.disable(gl.SCISSOR_TEST);
-    gl.viewport(0, 0, width, height);
-    const bgA = scene.background[3] / 255;
-    const bgRgbScale = this.premultiplyOutput ? bgA / 255 : 1 / 255;
-    gl.clearColor(scene.background[0] * bgRgbScale, scene.background[1] * bgRgbScale, scene.background[2] * bgRgbScale, bgA);
-    gl.clear(gl.COLOR_BUFFER_BIT);
+    const tx1 = Math.min(maxTx, Math.ceil((vis.x + vis.width) / TILE_SIZE) - 1);
+    const ty1 = Math.min(maxTy, Math.ceil((vis.y + vis.height) / TILE_SIZE) - 1);
 
     let drawCalls = 0;
     let tilesEvaluated = 0;
     let tilesRecomposed = 0;
     let tilesCacheHit = 0;
 
-    const tilesToBlit: Array<{ tx: number; ty: number; texture: WebGLTexture }> = [];
+    // Phase 1: Evaluate visible tiles and recompose any dirty/uncached tiles offscreen.
+    const tilesToBlit: BlitTileItem[] = [];
+    const framePinnedKeys = new Set<TileKey>();
 
     for (let ty = ty0; ty <= ty1; ty++) {
       for (let tx = tx0; tx <= tx1; tx++) {
         tilesEvaluated++;
         const key = makeTileKey(tx, ty);
+        const tileW = Math.min(TILE_SIZE, width - tx * TILE_SIZE);
+        const tileH = Math.min(TILE_SIZE, height - ty * TILE_SIZE);
+
+        if (sceneUnchanged) {
+          const cached = this.compositeCache.getForUnchangedScene(key, tileW, tileH);
+          if (cached) {
+            tilesCacheHit++;
+            framePinnedKeys.add(key);
+            tilesToBlit.push({ tx, ty, texW: cached.texW, texH: cached.texH, texture: cached.texture, entry: cached, isTransient: false });
+            continue;
+          }
+          if (this.compositeCache.isKnownEmpty(key)) {
+            continue;
+          }
+        }
+
         const evalRes = this.evaluateTileSignature(tx, ty, key, scene, bottomToTop, overlays, useCache);
         if (!evalRes.hasContribution) {
-          const stale = this.compositeCache.get(key);
-          if (stale) {
-            this.releaseRgbaTile(stale.texture);
-            this.compositeCache.delete(key);
+          if (useCache) {
+            if (sceneUnchanged) {
+              this.compositeCache.markKnownEmpty(key);
+            } else if (!overlays.hasAny) {
+              this.compositeCache.markKnownEmpty(key);
+            } else {
+              this.compositeCache.deleteStale(key);
+            }
           }
           continue;
         }
 
         if (useCache) {
-          const cached = this.compositeCache.get(key);
-          if (cached && cached.signature === evalRes.signature) {
-            cached.lastUsedSeq = ++this.compositeAccessSeq;
+          const cached = this.compositeCache.getBySignature(key, evalRes.signature, tileW, tileH);
+          if (cached) {
             tilesCacheHit++;
-            tilesToBlit.push({ tx, ty, texture: cached.texture });
+            framePinnedKeys.add(key);
+            tilesToBlit.push({ tx, ty, texW: cached.texW, texH: cached.texH, texture: cached.texture, entry: cached, isTransient: false });
             continue;
           }
         }
 
         tilesRecomposed++;
-        const rendered = this.renderTileToPingPong(tx, ty, key, scene, bottomToTop, overlays);
+        // Composite cache tiles are always stored premultiplied so hardware mipmaps never develop dark alpha halos.
+        const rendered = this.renderTileToPingPong(tx, ty, key, scene, bottomToTop, overlays, true);
         drawCalls += rendered.drawCalls;
 
         if (useCache) {
-          let entry = this.compositeCache.get(key);
-          if (!entry) {
-            this.evictCompositeCacheIfNeeded(key);
-            const tex = this.acquireRgbaTile();
-            entry = { tx, ty, signature: evalRes.signature, texture: tex, lastUsedSeq: ++this.compositeAccessSeq };
-            this.compositeCache.set(key, entry);
-          } else {
-            entry.signature = evalRes.signature;
-            entry.lastUsedSeq = ++this.compositeAccessSeq;
+          const stored = this.compositeCache.store(
+            key,
+            tx,
+            ty,
+            tileW,
+            tileH,
+            evalRes.signature,
+            rendered.texture,
+            this.pingPong,
+            this.fbo,
+            framePinnedKeys
+          );
+          if (!stored.isTransient) {
+            framePinnedKeys.add(key);
           }
-          const prevCachedTex = entry.texture;
-          entry.texture = rendered.texture;
-          if (this.pingPong[0] === rendered.texture) this.pingPong[0] = prevCachedTex;
-          else this.pingPong[1] = prevCachedTex;
-          tilesToBlit.push({ tx, ty, texture: entry.texture });
+          tilesToBlit.push({
+            tx,
+            ty,
+            texW: stored.texW,
+            texH: stored.texH,
+            texture: stored.texture,
+            entry: stored.entry,
+            isTransient: stored.isTransient,
+          });
         } else {
-          this.blitTileToCanvas(tx, ty, width, height, rendered.texture);
-          drawCalls++;
+          const transient = this.compositeCache.createTransientCopy(tileW, tileH, rendered.texture, this.fbo);
+          tilesToBlit.push({ tx, ty, texW: tileW, texH: tileH, texture: transient, isTransient: true });
         }
       }
     }
 
-    if (useCache && tilesToBlit.length > 0) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, width, height);
-      gl.useProgram(this.progBlit.program);
-      gl.bindVertexArray(this.vao);
+    // Phase 2: Bind default framebuffer once and present tiles + optional backdrop.
+    const [a, b, c, d, e, f] = viewport.transform;
+    const camMat3 = this.camMat3;
+    camMat3[0] = a;
+    camMat3[1] = b;
+    camMat3[2] = 0;
+    camMat3[3] = c;
+    camMat3[4] = d;
+    camMat3[5] = 0;
+    camMat3[6] = e;
+    camMat3[7] = f;
+    camMat3[8] = 1;
+
+    const backdropColors = computeViewportBackdropColors(scene.background, viewport.backdrop, this.premultiplyOutput);
+    const visibleTileCount = (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
+    const hasEmptyVisibleTile = tilesToBlit.length < visibleTileCount;
+    const useEarlyZ = hasEmptyVisibleTile && tilesToBlit.length > 0 && this.hasDepthBuffer;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.disable(gl.DEPTH_TEST);
+    gl.viewport(0, 0, drawW, drawH);
+    gl.clearColor(0, 0, 0, 0);
+    if (useEarlyZ) {
+      gl.depthMask(true);
+      gl.clearDepth(1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    } else {
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+
+    gl.bindVertexArray(this.vao);
+
+    const drawBackdropPass = (depthZ: number) => {
+      const prog = this.progViewportBackdrop;
+      gl.useProgram(prog.program);
+      gl.uniform4f(prog.uniforms.u_rect, 0, 0, width, height);
+      gl.uniformMatrix3fv(prog.uniforms.u_cam, false, camMat3);
+      gl.uniform2f(prog.uniforms.u_vpCssSize, cssW, cssH);
+      gl.uniform1f(prog.uniforms.u_depth, depthZ);
+      gl.uniform4f(
+        prog.uniforms.u_colorA,
+        backdropColors.emptyColorA[0],
+        backdropColors.emptyColorA[1],
+        backdropColors.emptyColorA[2],
+        backdropColors.emptyColorA[3]
+      );
+      gl.uniform4f(
+        prog.uniforms.u_colorB,
+        backdropColors.emptyColorB[0],
+        backdropColors.emptyColorB[1],
+        backdropColors.emptyColorB[2],
+        backdropColors.emptyColorB[3]
+      );
+      gl.uniform1f(prog.uniforms.u_checkerSize, backdropColors.emptyCheckerSize);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      drawCalls++;
+    };
+
+    const drawTileBlitPass = (depthZ: number) => {
+      if (tilesToBlit.length === 0) return;
+      const effectiveFilter: ViewportFilterMode = viewport.filter ?? 'nearest';
+      const prog = this.progBlitViewport;
+      const uRect = prog.uniforms.u_rect;
+
+      gl.useProgram(prog.program);
       gl.activeTexture(gl.TEXTURE0);
-      gl.uniform1i(this.progBlit.uniforms.u_src, 0);
+      gl.uniformMatrix3fv(prog.uniforms.u_cam, false, camMat3);
+      gl.uniform2f(prog.uniforms.u_vpCssSize, cssW, cssH);
+      gl.uniform1f(prog.uniforms.u_depth, depthZ);
+      gl.uniform1i(prog.uniforms.u_hasBackdrop, backdropColors.tileHasBackdrop ? 1 : 0);
+      gl.uniform4f(
+        prog.uniforms.u_bdColorA,
+        backdropColors.tileBdColorA[0],
+        backdropColors.tileBdColorA[1],
+        backdropColors.tileBdColorA[2],
+        backdropColors.tileBdColorA[3]
+      );
+      gl.uniform4f(
+        prog.uniforms.u_bdColorB,
+        backdropColors.tileBdColorB[0],
+        backdropColors.tileBdColorB[1],
+        backdropColors.tileBdColorB[2],
+        backdropColors.tileBdColorB[3]
+      );
+      gl.uniform1f(prog.uniforms.u_checkerSize, backdropColors.tileCheckerSize);
+      gl.uniform1i(prog.uniforms.u_premultiply, this.premultiplyOutput ? 1 : 0);
 
       for (const item of tilesToBlit) {
         const originX = item.tx * TILE_SIZE;
         const originY = item.ty * TILE_SIZE;
-        const tileW = Math.min(TILE_SIZE, width - originX);
-        const tileH = Math.min(TILE_SIZE, height - originY);
-
-        const ndcX0 = (originX / width) * 2 - 1;
-        const ndcX1 = ((originX + tileW) / width) * 2 - 1;
-        const ndcYTop = 1 - (originY / height) * 2;
-        const ndcYBottom = 1 - ((originY + tileH) / height) * 2;
 
         gl.bindTexture(gl.TEXTURE_2D, item.texture);
-        gl.uniform4f(this.progBlit.uniforms.u_dstRectNdc, ndcX0, ndcYBottom, ndcX1, ndcYTop);
-        gl.uniform4f(this.progBlit.uniforms.u_uvRect, 0, tileH / TILE_SIZE, tileW / TILE_SIZE, 0);
+        if (item.entry) {
+          if (effectiveFilter === 'mipmap' && !item.entry.mipmapValid) {
+            gl.generateMipmap(gl.TEXTURE_2D);
+            item.entry.mipmapValid = true;
+          }
+          if (item.entry.filterMode !== effectiveFilter) {
+            setGlTextureFilter(gl, effectiveFilter);
+            item.entry.filterMode = effectiveFilter;
+          }
+        } else {
+          if (effectiveFilter === 'mipmap') {
+            gl.generateMipmap(gl.TEXTURE_2D);
+          }
+          setGlTextureFilter(gl, effectiveFilter);
+        }
+
+        gl.uniform4f(uRect, originX, originY, item.texW, item.texH);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
         drawCalls++;
+
+        if (item.isTransient) {
+          this.compositeCache.releaseTransient(item.texture, item.texW, item.texH);
+        }
       }
+    };
+
+    if (!hasEmptyVisibleTile) {
+      drawTileBlitPass(0.0);
+    } else if (tilesToBlit.length === 0) {
+      drawBackdropPass(0.0);
+    } else if (useEarlyZ) {
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LESS);
+      gl.depthMask(true);
+      drawTileBlitPass(0.0);
+      gl.depthMask(false);
+      drawBackdropPass(0.5);
+      gl.depthMask(true);
+      gl.disable(gl.DEPTH_TEST);
+    } else {
+      drawBackdropPass(0.0);
+      drawTileBlitPass(0.0);
     }
 
     this.unbindAllTextureUnits();
     gl.bindVertexArray(null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-    return { drawCalls, tilesEvaluated, tilesRecomposed, tilesCacheHit, overlayUploads: this.frameOverlayUploads };
+    return { drawCalls, tilesEvaluated, tilesRecomposed, tilesCacheHit, overlayUploads: this.overlayCache.getFrameUploads() };
   }
 
   renderToRgba(scene: RenderScene, options?: Pick<ComposeOptions, 'overlays'>): Uint8ClampedArray {
@@ -309,7 +497,7 @@ export class WebGLTileCompositor {
     }
 
     const overlays = indexOverlays(options?.overlays);
-    this.pruneOverlayCaches(overlays);
+    this.overlayCache.prune(overlays);
     const bottomToTop = collectVisibleBottomToTop(scene.layers);
 
     const tilesX = Math.ceil(width / TILE_SIZE);
@@ -330,7 +518,7 @@ export class WebGLTileCompositor {
         const tileH = Math.min(TILE_SIZE, height - originY);
         if (tileW <= 0 || tileH <= 0) continue;
 
-        const rendered = this.renderTileToPingPong(tx, ty, key, scene, bottomToTop, overlays);
+        const rendered = this.renderTileToPingPong(tx, ty, key, scene, bottomToTop, overlays, false);
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, rendered.texture, 0);
         gl.readPixels(0, 0, tileW, tileH, gl.RGBA, gl.UNSIGNED_BYTE, tileReadBuf);
@@ -358,17 +546,15 @@ export class WebGLTileCompositor {
     this.canvas.removeEventListener('webglcontextlost', this.boundOnContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.boundOnContextRestored);
 
+    this.overlayCache.dispose();
+    this.compositeCache.dispose();
+
     const gl = this.gl;
     if (!gl.isContextLost()) {
-      this.releaseAllOverlayCaches();
-      for (const entry of this.compositeCache.values()) {
-        gl.deleteTexture(entry.texture);
-      }
-      for (const tex of this.freeRgbaTiles) gl.deleteTexture(tex);
-      for (const tex of this.freeR8Tiles) gl.deleteTexture(tex);
       gl.deleteTexture(this.pingPong[0]);
       gl.deleteTexture(this.pingPong[1]);
-      gl.deleteProgram(this.progBlit.program);
+      gl.deleteProgram(this.progViewportBackdrop.program);
+      gl.deleteProgram(this.progBlitViewport.program);
       gl.deleteProgram(this.progBlend2D.program);
       gl.deleteProgram(this.progBlendArray.program);
       gl.deleteBuffer(this.vbo);
@@ -376,9 +562,6 @@ export class WebGLTileCompositor {
       gl.deleteFramebuffer(this.fbo);
     }
 
-    this.compositeCache.clear();
-    this.freeRgbaTiles = [];
-    this.freeR8Tiles = [];
     this.gpuCache.dispose();
     disposeEffectGlContext(this.gl);
   }
@@ -405,9 +588,29 @@ export class WebGLTileCompositor {
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
 
-    this.pingPong = [this.createRgbaTileTexture(), this.createRgbaTileTexture()];
+    this.pingPong = [createMipmappedTileTexture(gl, TILE_SIZE, TILE_SIZE), createMipmappedTileTexture(gl, TILE_SIZE, TILE_SIZE)];
 
-    this.progBlit = compileProgram(gl, BLIT_TILE_VERT_300ES, BLIT_TILE_FRAG_300ES, ['u_dstRectNdc', 'u_uvRect', 'u_src', 'u_premultiply']);
+    this.progViewportBackdrop = compileProgram(gl, VIEWPORT_RECT_VERT_300ES, VIEWPORT_BACKDROP_FRAG_300ES, [
+      'u_rect',
+      'u_cam',
+      'u_vpCssSize',
+      'u_depth',
+      'u_colorA',
+      'u_colorB',
+      'u_checkerSize',
+    ]);
+    this.progBlitViewport = compileProgram(gl, VIEWPORT_RECT_VERT_300ES, BLIT_VIEWPORT_FRAG_300ES, [
+      'u_rect',
+      'u_cam',
+      'u_vpCssSize',
+      'u_depth',
+      'u_src',
+      'u_hasBackdrop',
+      'u_bdColorA',
+      'u_bdColorB',
+      'u_checkerSize',
+      'u_premultiply',
+    ]);
 
     const blendUniforms = [
       'u_src',
@@ -417,6 +620,7 @@ export class WebGLTileCompositor {
       'u_dst',
       'u_opacity',
       'u_blendMode',
+      'u_premultiplyOut',
       'u_hasStrokeMask',
       'u_strokeMask',
       'u_strokeColor',
@@ -433,9 +637,8 @@ export class WebGLTileCompositor {
     this.progBlend2D = compileProgram(gl, QUAD_VERT_300ES, BLEND_2D_FRAG_300ES, blendUniforms);
     this.progBlendArray = compileProgram(gl, QUAD_VERT_300ES, BLEND_ARRAY_FRAG_300ES, blendUniforms);
 
-    gl.useProgram(this.progBlit.program);
-    gl.uniform1i(this.progBlit.uniforms.u_src, 0);
-    gl.uniform1i(this.progBlit.uniforms.u_premultiply, this.premultiplyOutput ? 1 : 0);
+    gl.useProgram(this.progBlitViewport.program);
+    gl.uniform1i(this.progBlitViewport.uniforms.u_src, 0);
 
     for (const prog of [this.progBlend2D, this.progBlendArray]) {
       gl.useProgram(prog.program);
@@ -457,13 +660,8 @@ export class WebGLTileCompositor {
 
   private handleContextLostInternal(): void {
     this.contextLost = true;
-    this.compositeCache.clear();
-    this.freeRgbaTiles = [];
-    this.freeR8Tiles = [];
-    this.strokeMaskCache.clear();
-    this.floatLiftCache.clear();
-    this.cachedFloatImages.clear();
-    this.patchTileCache.clear();
+    this.compositeCache.onContextLost();
+    this.overlayCache.onContextLost();
     this.gpuCache.onContextLost();
     this.options?.onContextLost?.();
   }
@@ -524,7 +722,7 @@ export class WebGLTileCompositor {
       const bmIdx = blendModeToIndex(layer.blendMode);
       let srcTag = '_';
       if (patchRaw) {
-        srcTag = `P${this.getPatchBufferId(patchRaw)}`;
+        srcTag = `P${this.overlayCache.getPatchBufferId(patchRaw)}`;
       } else if (baseTileId) {
         srcTag = baseTileId;
       }
@@ -548,7 +746,8 @@ export class WebGLTileCompositor {
     key: TileKey,
     scene: RenderScene,
     bottomToTop: readonly RenderLayerSpec[],
-    overlays: IndexedOverlays
+    overlays: IndexedOverlays,
+    premultiplyFinal: boolean
   ): { texture: WebGLTexture; drawCalls: number } {
     const pinnedIds = collectTileKeyPinnedIds(key, bottomToTop, overlays);
     const gl = this.gl;
@@ -556,19 +755,23 @@ export class WebGLTileCompositor {
     const originY = ty * TILE_SIZE;
     const tileW = Math.min(TILE_SIZE, scene.canvasSize.width - originX);
     const tileH = Math.min(TILE_SIZE, scene.canvasSize.height - originY);
+    const useScissor = tileW < TILE_SIZE || tileH < TILE_SIZE;
 
     let front = this.pingPong[0];
     let back = this.pingPong[1];
     let drawCalls = 0;
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, front, 0);
-    gl.disable(gl.BLEND);
-    gl.disable(gl.SCISSOR_TEST);
-    gl.viewport(0, 0, TILE_SIZE, TILE_SIZE);
-    gl.clearColor(scene.background[0] / 255, scene.background[1] / 255, scene.background[2] / 255, scene.background[3] / 255);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.bindVertexArray(this.vao);
+    const activePasses: Array<{
+      layer: RenderLayerSpec;
+      patchRaw: Uint8Array | null | undefined;
+      baseTileId: TileId | undefined;
+      stroke: StrokeOverlayView | undefined;
+      strokeRawMask: Uint8Array | undefined;
+      floatOv: FloatingMoveOverlayView | undefined;
+      floatDx: number;
+      floatDy: number;
+      isFloatTarget: boolean;
+    }> = [];
 
     for (const layer of bottomToTop) {
       const patch = overlays.patchByLayer.get(layer.id);
@@ -596,392 +799,143 @@ export class WebGLTileCompositor {
       }
 
       if (!baseTileId && !patchRaw && !strokeRawMask && !isFloatTarget) continue;
+      activePasses.push({ layer, patchRaw, baseTileId, stroke, strokeRawMask, floatOv, floatDx, floatDy, isFloatTarget });
+    }
 
-      let patchTex: WebGLTexture | undefined;
-      let baseSlot: GpuSlotHandle | undefined;
-      if (patchRaw) {
-        patchTex = this.ensurePatchTileTexture(layer.id, key, patchRaw);
-      } else if (baseTileId) {
-        baseSlot = this.gpuCache.ensureSlot(baseTileId, pinnedIds);
-      }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, front, 0);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.CULL_FACE);
+    gl.disable(gl.DEPTH_TEST);
+    gl.viewport(0, 0, TILE_SIZE, TILE_SIZE);
+    if (useScissor) {
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(0, 0, tileW, tileH);
+    } else {
+      gl.disable(gl.SCISSOR_TEST);
+    }
 
-      let strokeTex: WebGLTexture | null = null;
-      let clipTex: WebGLTexture | null = null;
-      if (strokeRawMask && stroke) {
-        strokeTex = this.ensureStrokeMaskTexture(stroke, key, strokeRawMask);
-        if (stroke.selectionMask) {
-          const selId = stroke.selectionMask.tiles.get(key);
-          const selSlot = selId ? this.gpuCache.ensureSlot(selId, pinnedIds) : undefined;
-          clipTex = selSlot?.texture ?? null;
+    const bgA = scene.background[3] / 255;
+    const premulEmpty = activePasses.length === 0 && premultiplyFinal ? bgA / 255 : 1 / 255;
+    gl.clearColor(scene.background[0] * premulEmpty, scene.background[1] * premulEmpty, scene.background[2] * premulEmpty, bgA);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindVertexArray(this.vao);
+
+    try {
+      for (let passIdx = 0; passIdx < activePasses.length; passIdx++) {
+        const { layer, patchRaw, baseTileId, stroke, strokeRawMask, floatOv, floatDx, floatDy, isFloatTarget } = activePasses[passIdx];
+        const isFinalPass = passIdx === activePasses.length - 1;
+
+        let patchTex: WebGLTexture | undefined;
+        let baseSlot: GpuSlotHandle | undefined;
+        if (patchRaw) {
+          patchTex = this.overlayCache.ensurePatchTile(layer.id, key, patchRaw);
+        } else if (baseTileId) {
+          baseSlot = this.gpuCache.ensureSlot(baseTileId, pinnedIds);
         }
-      }
 
-      let floatTex: WebGLTexture | null = null;
-      let liftTex: WebGLTexture | null = null;
-      if (isFloatTarget && floatOv) {
-        floatTex = this.ensureFloatingImageTexture(floatOv);
-        const liftRaw = floatOv.getLiftedMaskTiles().get(key);
-        liftTex = liftRaw ? this.ensureFloatLiftTexture(floatOv.moveId, key, liftRaw) : null;
-      }
+        let strokeTex: WebGLTexture | null = null;
+        let clipTex: WebGLTexture | null = null;
+        if (strokeRawMask && stroke) {
+          strokeTex = this.overlayCache.ensureStrokeMask(stroke, key, strokeRawMask);
+          if (stroke.selectionMask) {
+            const selId = stroke.selectionMask.tiles.get(key);
+            const selSlot = selId ? this.gpuCache.ensureSlot(selId, pinnedIds) : undefined;
+            clipTex = selSlot?.texture ?? null;
+          }
+        }
 
-      const useArrayProg = !patchTex && baseSlot?.mode === 'array-atlas';
-      const blendProg = useArrayProg ? this.progBlendArray : this.progBlend2D;
-      gl.useProgram(blendProg.program);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, back, 0);
+        let floatTex: WebGLTexture | null = null;
+        let liftTex: WebGLTexture | null = null;
+        if (isFloatTarget && floatOv) {
+          floatTex = this.overlayCache.ensureFloatingImage(floatOv);
+          const liftRaw = floatOv.getLiftedMaskTiles().get(key);
+          liftTex = liftRaw ? this.overlayCache.ensureFloatLift(floatOv.moveId, key, liftRaw) : null;
+        }
 
-      gl.activeTexture(gl.TEXTURE0);
-      if (patchTex) {
-        gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
-        gl.bindTexture(gl.TEXTURE_2D, patchTex);
-        gl.uniform1i(blendProg.uniforms.u_hasSrc, 1);
-      } else if (baseSlot) {
-        gl.uniform1i(blendProg.uniforms.u_hasSrc, 1);
-        if (useArrayProg) {
-          gl.bindTexture(gl.TEXTURE_2D, null);
-          gl.bindTexture(gl.TEXTURE_2D_ARRAY, baseSlot.texture);
-          gl.uniform1i(blendProg.uniforms.u_srcLayer, baseSlot.layerIndex);
-        } else {
+        const useArrayProg = !patchTex && baseSlot?.mode === 'array-atlas';
+        const blendProg = useArrayProg ? this.progBlendArray : this.progBlend2D;
+        gl.useProgram(blendProg.program);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, back, 0);
+
+        gl.activeTexture(gl.TEXTURE0);
+        if (patchTex) {
           gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
-          gl.bindTexture(gl.TEXTURE_2D, baseSlot.texture);
+          gl.bindTexture(gl.TEXTURE_2D, patchTex);
+          gl.uniform1i(blendProg.uniforms.u_hasSrc, 1);
+        } else if (baseSlot) {
+          gl.uniform1i(blendProg.uniforms.u_hasSrc, 1);
+          if (useArrayProg) {
+            gl.bindTexture(gl.TEXTURE_2D, null);
+            gl.bindTexture(gl.TEXTURE_2D_ARRAY, baseSlot.texture);
+            gl.uniform1i(blendProg.uniforms.u_srcLayer, baseSlot.layerIndex);
+          } else {
+            gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+            gl.bindTexture(gl.TEXTURE_2D, baseSlot.texture);
+          }
+        } else {
+          gl.bindTexture(gl.TEXTURE_2D, null);
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+          gl.uniform1i(blendProg.uniforms.u_hasSrc, 0);
         }
-      } else {
-        gl.bindTexture(gl.TEXTURE_2D, null);
-        gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
-        gl.uniform1i(blendProg.uniforms.u_hasSrc, 0);
+
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, front);
+
+        gl.uniform1f(blendProg.uniforms.u_opacity, layer.opacity);
+        gl.uniform1i(blendProg.uniforms.u_blendMode, blendModeToIndex(layer.blendMode));
+        gl.uniform1i(blendProg.uniforms.u_premultiplyOut, isFinalPass && premultiplyFinal ? 1 : 0);
+
+        if (strokeTex && stroke) {
+          gl.uniform1i(blendProg.uniforms.u_hasStrokeMask, 1);
+          gl.activeTexture(gl.TEXTURE2);
+          gl.bindTexture(gl.TEXTURE_2D, strokeTex);
+          gl.uniform4f(
+            blendProg.uniforms.u_strokeColor,
+            stroke.style.color[0] / 255,
+            stroke.style.color[1] / 255,
+            stroke.style.color[2] / 255,
+            stroke.style.color[3] / 255
+          );
+          gl.uniform1f(blendProg.uniforms.u_strokeOpacity, stroke.style.opacity);
+
+          gl.uniform1i(blendProg.uniforms.u_hasStrokeClip, clipTex ? 1 : 0);
+          gl.activeTexture(gl.TEXTURE3);
+          gl.bindTexture(gl.TEXTURE_2D, clipTex);
+        } else {
+          gl.uniform1i(blendProg.uniforms.u_hasStrokeMask, 0);
+          gl.uniform1i(blendProg.uniforms.u_hasStrokeClip, 0);
+        }
+
+        if (floatTex && floatOv) {
+          gl.uniform1i(blendProg.uniforms.u_hasFloating, 1);
+          gl.uniform2f(blendProg.uniforms.u_tileOrigin, originX, originY);
+          gl.uniform4f(blendProg.uniforms.u_floatRect, floatDx, floatDy, floatOv.floatingSize.width, floatOv.floatingSize.height);
+          gl.activeTexture(gl.TEXTURE4);
+          gl.bindTexture(gl.TEXTURE_2D, floatTex);
+
+          gl.uniform1i(blendProg.uniforms.u_hasFloatLiftMask, liftTex ? 1 : 0);
+          gl.activeTexture(gl.TEXTURE5);
+          gl.bindTexture(gl.TEXTURE_2D, liftTex);
+        } else {
+          gl.uniform1i(blendProg.uniforms.u_hasFloating, 0);
+          gl.uniform1i(blendProg.uniforms.u_hasFloatLiftMask, 0);
+        }
+
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        drawCalls++;
+
+        const tmp = front;
+        front = back;
+        back = tmp;
       }
-
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, front);
-
-      gl.uniform1f(blendProg.uniforms.u_opacity, layer.opacity);
-      gl.uniform1i(blendProg.uniforms.u_blendMode, blendModeToIndex(layer.blendMode));
-
-      if (strokeTex && stroke) {
-        gl.uniform1i(blendProg.uniforms.u_hasStrokeMask, 1);
-        gl.activeTexture(gl.TEXTURE2);
-        gl.bindTexture(gl.TEXTURE_2D, strokeTex);
-        gl.uniform4f(
-          blendProg.uniforms.u_strokeColor,
-          stroke.style.color[0] / 255,
-          stroke.style.color[1] / 255,
-          stroke.style.color[2] / 255,
-          stroke.style.color[3] / 255
-        );
-        gl.uniform1f(blendProg.uniforms.u_strokeOpacity, stroke.style.opacity);
-
-        gl.uniform1i(blendProg.uniforms.u_hasStrokeClip, clipTex ? 1 : 0);
-        gl.activeTexture(gl.TEXTURE3);
-        gl.bindTexture(gl.TEXTURE_2D, clipTex);
-      } else {
-        gl.uniform1i(blendProg.uniforms.u_hasStrokeMask, 0);
-        gl.uniform1i(blendProg.uniforms.u_hasStrokeClip, 0);
+    } finally {
+      if (useScissor) {
+        gl.disable(gl.SCISSOR_TEST);
       }
-
-      if (floatTex && floatOv) {
-        gl.uniform1i(blendProg.uniforms.u_hasFloating, 1);
-        gl.uniform2f(blendProg.uniforms.u_tileOrigin, originX, originY);
-        gl.uniform4f(blendProg.uniforms.u_floatRect, floatDx, floatDy, floatOv.floatingSize.width, floatOv.floatingSize.height);
-        gl.activeTexture(gl.TEXTURE4);
-        gl.bindTexture(gl.TEXTURE_2D, floatTex);
-
-        gl.uniform1i(blendProg.uniforms.u_hasFloatLiftMask, liftTex ? 1 : 0);
-        gl.activeTexture(gl.TEXTURE5);
-        gl.bindTexture(gl.TEXTURE_2D, liftTex);
-      } else {
-        gl.uniform1i(blendProg.uniforms.u_hasFloating, 0);
-        gl.uniform1i(blendProg.uniforms.u_hasFloatLiftMask, 0);
-      }
-
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-      drawCalls++;
-
-      const tmp = front;
-      front = back;
-      back = tmp;
     }
 
     return { texture: front, drawCalls };
-  }
-
-  private blitTileToCanvas(tx: number, ty: number, width: number, height: number, texture: WebGLTexture): void {
-    const gl = this.gl;
-    const originX = tx * TILE_SIZE;
-    const originY = ty * TILE_SIZE;
-    const tileW = Math.min(TILE_SIZE, width - originX);
-    const tileH = Math.min(TILE_SIZE, height - originY);
-
-    const ndcX0 = (originX / width) * 2 - 1;
-    const ndcX1 = ((originX + tileW) / width) * 2 - 1;
-    const ndcYTop = 1 - (originY / height) * 2;
-    const ndcYBottom = 1 - ((originY + tileH) / height) * 2;
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, width, height);
-    gl.useProgram(this.progBlit.program);
-    gl.bindVertexArray(this.vao);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.uniform4f(this.progBlit.uniforms.u_dstRectNdc, ndcX0, ndcYBottom, ndcX1, ndcYTop);
-    gl.uniform4f(this.progBlit.uniforms.u_uvRect, 0, tileH / TILE_SIZE, tileW / TILE_SIZE, 0);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-  }
-
-  private ensureStrokeMaskTexture(stroke: StrokeOverlayView, key: TileKey, rawMask: Uint8Array): WebGLTexture {
-    const cacheKey = `${stroke.strokeId}:${key}`;
-    const rev = stroke.getTileRevision(key);
-    const existing = this.strokeMaskCache.get(cacheKey);
-    if (existing && existing.revision === rev) {
-      return existing.texture;
-    }
-
-    const tex = existing ? existing.texture : this.acquireR8Tile();
-    const gl = this.gl;
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TILE_SIZE, TILE_SIZE, gl.RED, gl.UNSIGNED_BYTE, rawMask);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    this.frameOverlayUploads++;
-
-    this.strokeMaskCache.set(cacheKey, {
-      strokeId: stroke.strokeId,
-      tileKey: key,
-      revision: rev,
-      texture: tex,
-    });
-    return tex;
-  }
-
-  private ensureFloatLiftTexture(moveId: string, key: TileKey, rawMask: Uint8Array): WebGLTexture {
-    const cacheKey = `${moveId}:${key}`;
-    const existing = this.floatLiftCache.get(cacheKey);
-    if (existing) {
-      return existing.texture;
-    }
-
-    const tex = this.acquireR8Tile();
-    const gl = this.gl;
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TILE_SIZE, TILE_SIZE, gl.RED, gl.UNSIGNED_BYTE, rawMask);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    this.frameOverlayUploads++;
-
-    this.floatLiftCache.set(cacheKey, { moveId, texture: tex });
-    return tex;
-  }
-
-  private ensureFloatingImageTexture(floatOv: FloatingMoveOverlayView): WebGLTexture {
-    const existing = this.cachedFloatImages.get(floatOv.moveId);
-    if (existing) {
-      return existing.texture;
-    }
-
-    const w = Math.max(1, floatOv.floatingSize.width);
-    const h = Math.max(1, floatOv.floatingSize.height);
-    if (w > this.maxTextureSize || h > this.maxTextureSize) {
-      throw new Error(`WebGLTileCompositor: floating image (${w}x${h}) exceeds MAX_TEXTURE_SIZE (${this.maxTextureSize})`);
-    }
-
-    const gl = this.gl;
-    const tex = gl.createTexture();
-    if (!tex) throw new Error('WebGLTileCompositor: failed to allocate floating image texture');
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.RGBA8,
-      w,
-      h,
-      0,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      floatOv.floatingPixels.byteLength >= w * h * 4 ? floatOv.floatingPixels : new Uint8Array(w * h * 4)
-    );
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    this.frameOverlayUploads++;
-
-    this.cachedFloatImages.set(floatOv.moveId, { moveId: floatOv.moveId, texture: tex });
-    return tex;
-  }
-
-  private ensurePatchTileTexture(layerId: string, key: TileKey, rawRgba: Uint8Array): WebGLTexture {
-    const cacheKey = `${layerId}:${key}`;
-    const existing = this.patchTileCache.get(cacheKey);
-    if (existing && existing.rawRef === rawRgba) {
-      return existing.texture;
-    }
-
-    const tex = existing ? existing.texture : this.acquireRgbaTile();
-    const gl = this.gl;
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TILE_SIZE, TILE_SIZE, gl.RGBA, gl.UNSIGNED_BYTE, rawRgba);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    this.frameOverlayUploads++;
-
-    this.patchTileCache.set(cacheKey, {
-      layerId,
-      tileKey: key,
-      rawRef: rawRgba,
-      texture: tex,
-    });
-    return tex;
-  }
-
-  private pruneOverlayCaches(overlays: IndexedOverlays): void {
-    const activeStrokesById = new Map<string, StrokeOverlayView>();
-    for (const s of overlays.strokeByLayer.values()) activeStrokesById.set(s.strokeId, s);
-
-    for (const [k, entry] of Array.from(this.strokeMaskCache.entries())) {
-      const stroke = activeStrokesById.get(entry.strokeId);
-      if (!stroke || !stroke.getMaskTiles().has(entry.tileKey)) {
-        this.releaseR8Tile(entry.texture);
-        this.strokeMaskCache.delete(k);
-      }
-    }
-
-    const activeMoveIds = new Set<string>();
-    for (const f of overlays.floatByLayer.values()) activeMoveIds.add(f.moveId);
-
-    for (const [k, entry] of Array.from(this.floatLiftCache.entries())) {
-      if (!activeMoveIds.has(entry.moveId)) {
-        this.releaseR8Tile(entry.texture);
-        this.floatLiftCache.delete(k);
-      }
-    }
-    for (const [moveId, entry] of Array.from(this.cachedFloatImages.entries())) {
-      if (!activeMoveIds.has(moveId)) {
-        if (!this.gl.isContextLost()) {
-          this.gl.deleteTexture(entry.texture);
-        }
-        this.cachedFloatImages.delete(moveId);
-      }
-    }
-
-    for (const [k, entry] of Array.from(this.patchTileCache.entries())) {
-      const patch = overlays.patchByLayer.get(entry.layerId);
-      if (!patch || !patch.tiles.get(entry.tileKey)) {
-        this.releaseRgbaTile(entry.texture);
-        this.patchTileCache.delete(k);
-      }
-    }
-  }
-
-  private releaseAllOverlayCaches(): void {
-    for (const entry of this.strokeMaskCache.values()) {
-      this.releaseR8Tile(entry.texture);
-    }
-    this.strokeMaskCache.clear();
-
-    for (const entry of this.floatLiftCache.values()) {
-      this.releaseR8Tile(entry.texture);
-    }
-    this.floatLiftCache.clear();
-
-    if (!this.gl.isContextLost()) {
-      for (const entry of this.cachedFloatImages.values()) {
-        this.gl.deleteTexture(entry.texture);
-      }
-    }
-    this.cachedFloatImages.clear();
-
-    for (const entry of this.patchTileCache.values()) {
-      this.releaseRgbaTile(entry.texture);
-    }
-    this.patchTileCache.clear();
-  }
-
-  private evictCompositeCacheIfNeeded(keepKey: TileKey): void {
-    if (this.compositeCache.size < this.maxCompositeTiles) return;
-    let oldestKey: TileKey | undefined;
-    let oldestSeq = Number.POSITIVE_INFINITY;
-    for (const [k, entry] of this.compositeCache.entries()) {
-      if (k === keepKey) continue;
-      if (entry.lastUsedSeq < oldestSeq) {
-        oldestSeq = entry.lastUsedSeq;
-        oldestKey = k;
-      }
-    }
-    if (oldestKey !== undefined) {
-      const victim = this.compositeCache.get(oldestKey);
-      if (victim) {
-        this.releaseRgbaTile(victim.texture);
-      }
-      this.compositeCache.delete(oldestKey);
-    }
-  }
-
-  private releaseRgbaTile(tex: WebGLTexture): void {
-    if (this.freeRgbaTiles.length < MAX_FREE_TILE_POOL) {
-      this.freeRgbaTiles.push(tex);
-    } else if (!this.gl.isContextLost()) {
-      this.gl.deleteTexture(tex);
-    }
-  }
-
-  private releaseR8Tile(tex: WebGLTexture): void {
-    if (this.freeR8Tiles.length < MAX_FREE_TILE_POOL) {
-      this.freeR8Tiles.push(tex);
-    } else if (!this.gl.isContextLost()) {
-      this.gl.deleteTexture(tex);
-    }
-  }
-
-  private getPatchBufferId(buf: Uint8Array): number {
-    let id = this.patchBufferIds.get(buf);
-    if (id === undefined) {
-      id = this.nextPatchBufferId++;
-      this.patchBufferIds.set(buf, id);
-    }
-    return id;
-  }
-
-  private acquireRgbaTile(): WebGLTexture {
-    return this.freeRgbaTiles.pop() ?? this.createRgbaTileTexture();
-  }
-
-  private acquireR8Tile(): WebGLTexture {
-    return this.freeR8Tiles.pop() ?? this.createR8TileTexture();
-  }
-
-  private createRgbaTileTexture(): WebGLTexture {
-    const gl = this.gl;
-    const tex = gl.createTexture();
-    if (!tex) throw new Error('WebGLTileCompositor: failed to create RGBA8 tile texture');
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, TILE_SIZE, TILE_SIZE);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    return tex;
-  }
-
-  private createR8TileTexture(): WebGLTexture {
-    const gl = this.gl;
-    const tex = gl.createTexture();
-    if (!tex) throw new Error('WebGLTileCompositor: failed to create R8 tile texture');
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R8, TILE_SIZE, TILE_SIZE);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    return tex;
   }
 
   private unbindAllTextureUnits(): void {
@@ -993,70 +947,6 @@ export class WebGLTileCompositor {
     }
     gl.activeTexture(gl.TEXTURE0);
   }
-}
-
-const MAX_FREE_TILE_POOL = 128;
-
-interface CachedProgram {
-  readonly program: WebGLProgram;
-  readonly uniforms: Record<string, WebGLUniformLocation | null>;
-}
-
-interface CompositeCacheEntry {
-  readonly tx: number;
-  readonly ty: number;
-  signature: string;
-  texture: WebGLTexture;
-  lastUsedSeq: number;
-}
-
-interface CachedStrokeMaskTile {
-  readonly strokeId: string;
-  readonly tileKey: TileKey;
-  readonly revision: number;
-  readonly texture: WebGLTexture;
-}
-
-interface CachedFloatLiftTile {
-  readonly moveId: string;
-  readonly texture: WebGLTexture;
-}
-
-interface CachedFloatingImage {
-  readonly moveId: string;
-  readonly texture: WebGLTexture;
-}
-
-interface CachedPatchTile {
-  readonly layerId: string;
-  readonly tileKey: TileKey;
-  readonly rawRef: Uint8Array;
-  readonly texture: WebGLTexture;
-}
-
-interface IndexedOverlays {
-  readonly strokeByLayer: Map<string, StrokeOverlayView>;
-  readonly floatByLayer: Map<string, FloatingMoveOverlayView>;
-  readonly patchByLayer: Map<string, LayerPatch>;
-}
-
-function indexOverlays(overlays?: readonly RenderOverlay[]): IndexedOverlays {
-  const strokeByLayer = new Map<string, StrokeOverlayView>();
-  const floatByLayer = new Map<string, FloatingMoveOverlayView>();
-  const patchByLayer = new Map<string, LayerPatch>();
-
-  if (overlays) {
-    for (const ov of overlays) {
-      if (ov.kind === 'stroke') {
-        strokeByLayer.set(ov.layerId, ov);
-      } else if (ov.kind === 'floatingMove') {
-        floatByLayer.set(ov.targetLayerId, ov);
-      } else {
-        patchByLayer.set(ov.layerId, ov);
-      }
-    }
-  }
-  return { strokeByLayer, floatByLayer, patchByLayer };
 }
 
 function collectVisibleBottomToTop(layers: readonly RenderLayerSpec[]): RenderLayerSpec[] {
@@ -1081,54 +971,4 @@ function collectTileKeyPinnedIds(key: TileKey, bottomToTop: readonly RenderLayer
     if (selId) pinned.add(selId);
   }
   return pinned;
-}
-
-function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string, uniformNames: readonly string[]): CachedProgram {
-  const vs = gl.createShader(gl.VERTEX_SHADER);
-  if (!vs) throw new Error('WebGLTileCompositor: failed to create vertex shader');
-  gl.shaderSource(vs, vsSrc);
-  gl.compileShader(vs);
-  if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
-    const log = gl.getShaderInfoLog(vs);
-    gl.deleteShader(vs);
-    throw new Error(`Vertex shader compile error: ${log}`);
-  }
-
-  const fs = gl.createShader(gl.FRAGMENT_SHADER);
-  if (!fs) {
-    gl.deleteShader(vs);
-    throw new Error('WebGLTileCompositor: failed to create fragment shader');
-  }
-  gl.shaderSource(fs, fsSrc);
-  gl.compileShader(fs);
-  if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
-    const log = gl.getShaderInfoLog(fs);
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    throw new Error(`Fragment shader compile error: ${log}`);
-  }
-
-  const program = gl.createProgram();
-  if (!program) {
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    throw new Error('WebGLTileCompositor: failed to create shader program');
-  }
-  gl.attachShader(program, vs);
-  gl.attachShader(program, fs);
-  gl.linkProgram(program);
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    const log = gl.getProgramInfoLog(program);
-    gl.deleteProgram(program);
-    throw new Error(`Shader program link error: ${log}`);
-  }
-
-  const uniforms: Record<string, WebGLUniformLocation | null> = {};
-  for (const name of uniformNames) {
-    uniforms[name] = gl.getUniformLocation(program, name);
-  }
-  return { program, uniforms };
 }

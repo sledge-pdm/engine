@@ -7,31 +7,80 @@ void main() {
 }
 `;
 
-export const BLIT_TILE_VERT_300ES = `#version 300 es
+export const VIEWPORT_RECT_VERT_300ES = `#version 300 es
 layout(location = 0) in vec2 a_pos;
-uniform vec4 u_dstRectNdc;
-uniform vec4 u_uvRect;
+uniform vec4 u_rect;
+uniform mat3 u_cam;
+uniform vec2 u_vpCssSize;
+uniform float u_depth;
 out vec2 v_uv;
+out vec2 v_canvasPos;
 void main() {
   vec2 unit = a_pos * 0.5 + 0.5;
-  vec2 ndc = mix(u_dstRectNdc.xy, u_dstRectNdc.zw, unit);
-  v_uv = mix(u_uvRect.xy, u_uvRect.zw, unit);
-  gl_Position = vec4(ndc, 0.0, 1.0);
+  vec2 canvasPos = u_rect.xy + unit * u_rect.zw;
+  vec3 screenPos = u_cam * vec3(canvasPos, 1.0);
+  vec2 ndc = vec2(
+    (screenPos.x / u_vpCssSize.x) * 2.0 - 1.0,
+    1.0 - (screenPos.y / u_vpCssSize.y) * 2.0
+  );
+  v_canvasPos = canvasPos;
+  v_uv = unit;
+  gl_Position = vec4(ndc, u_depth, 1.0);
 }
 `;
 
-export const BLIT_TILE_FRAG_300ES = `#version 300 es
+export const VIEWPORT_BACKDROP_FRAG_300ES = `#version 300 es
+precision highp float;
+in vec2 v_canvasPos;
+out vec4 outColor;
+uniform vec4 u_colorA;
+uniform vec4 u_colorB;
+uniform float u_checkerSize;
+void main() {
+  if (u_checkerSize <= 0.0) {
+    outColor = u_colorA;
+    return;
+  }
+  vec2 cell = floor(v_canvasPos / u_checkerSize);
+  outColor = mod(cell.x + cell.y, 2.0) < 0.5 ? u_colorB : u_colorA;
+}
+`;
+
+export const BLIT_VIEWPORT_FRAG_300ES = `#version 300 es
 precision highp float;
 in vec2 v_uv;
+in vec2 v_canvasPos;
 out vec4 outColor;
 uniform sampler2D u_src;
+uniform int u_hasBackdrop;
+uniform vec4 u_bdColorA;
+uniform vec4 u_bdColorB;
+uniform float u_checkerSize;
 uniform int u_premultiply;
 void main() {
-  vec4 c = texture(u_src, v_uv);
-  if (u_premultiply == 1) {
-    c.rgb *= c.a;
+  vec4 src = texture(u_src, v_uv);
+  vec3 outPremul = src.rgb;
+  float outA = src.a;
+
+  if (u_hasBackdrop == 1 && outA < 1.0) {
+    vec4 bdPremul = u_bdColorA;
+    if (u_checkerSize > 0.0) {
+      vec2 cell = floor(v_canvasPos / u_checkerSize);
+      if (mod(cell.x + cell.y, 2.0) < 0.5) {
+        bdPremul = u_bdColorB;
+      }
+    }
+    float invA = 1.0 - outA;
+    outPremul = outPremul + bdPremul.rgb * invA;
+    outA = outA + bdPremul.a * invA;
   }
-  outColor = c;
+
+  if (u_premultiply == 1) {
+    outColor = vec4(clamp(outPremul, 0.0, 1.0), clamp(outA, 0.0, 1.0));
+  } else {
+    vec3 straight = outA > 0.0 ? outPremul / outA : vec3(0.0);
+    outColor = vec4(clamp(straight, 0.0, 1.0), clamp(outA, 0.0, 1.0));
+  }
 }
 `;
 
@@ -118,7 +167,11 @@ const BLEND_BODY_GLSL = `
 
   src.a *= u_opacity;
   vec4 dst = texture(u_dst, v_uv);
-  outColor = applyBlend(src, dst, u_blendMode);
+  vec4 blendedRes = applyBlend(src, dst, u_blendMode);
+  if (u_premultiplyOut == 1) {
+    blendedRes.rgb *= blendedRes.a;
+  }
+  outColor = blendedRes;
 `;
 
 export const BLEND_2D_FRAG_300ES = `#version 300 es
@@ -132,6 +185,7 @@ uniform int u_hasSrc;
 uniform sampler2D u_dst;
 uniform float u_opacity;
 uniform int u_blendMode;
+uniform int u_premultiplyOut;
 
 uniform int u_hasStrokeMask;
 uniform sampler2D u_strokeMask;
@@ -168,6 +222,7 @@ uniform int u_hasSrc;
 uniform sampler2D u_dst;
 uniform float u_opacity;
 uniform int u_blendMode;
+uniform int u_premultiplyOut;
 
 uniform int u_hasStrokeMask;
 uniform sampler2D u_strokeMask;

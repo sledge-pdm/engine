@@ -255,10 +255,44 @@ export interface RenderScene {
   readonly layers: readonly RenderLayerSpec[];
 }
 
+export type ViewportFilterMode = 'nearest' | 'linear' | 'mipmap';
+
+export interface ViewportBackdropSpec {
+  /** Base canvas color behind transparent pixels (RGBA 0..255). */
+  readonly baseColor: RGBA;
+  /** Checkerboard overlay color drawn over baseColor (RGBA 0..255). */
+  readonly checkerColor: RGBA;
+  /** Checker cell size in logical canvas pixels (<= 0 disables checkerboard). */
+  readonly checkerSize: number;
+}
+
+export interface ViewportRenderSpec {
+  /** Backing buffer width in physical pixels. */
+  readonly pixelWidth: number;
+  /** Backing buffer height in physical pixels. */
+  readonly pixelHeight: number;
+  /** Logical viewport width in CSS pixels (coordinate space of `transform`). */
+  readonly cssWidth: number;
+  /** Logical viewport height in CSS pixels (coordinate space of `transform`). */
+  readonly cssHeight: number;
+  /**
+   * 2D affine matrix [a, b, c, d, e, f] mapping canvas space (cx, cy) -> viewport CSS space (vx, vy):
+   *   vx = a * cx + c * cy + e
+   *   vy = b * cx + d * cy + f
+   */
+  readonly transform: readonly [number, number, number, number, number, number];
+  /** Sampling filter when blitting tiles to the viewport. Defaults to 'nearest'. */
+  readonly filter?: ViewportFilterMode;
+  /** Optional backdrop (base color + checkerboard) rendered inside [0, 0, canvasW, canvasH]. */
+  readonly backdrop?: ViewportBackdropSpec;
+}
+
 export interface ComposeOptions {
   readonly useCompositeCache?: boolean;
   readonly visibleRect?: Rect2D;
   readonly overlays?: readonly RenderOverlay[];
+  /** When set, renders into a viewport-fixed backing buffer using the given 2D camera transform. Defaults to 1:1 identity canvas viewport. */
+  readonly viewport?: ViewportRenderSpec;
 }
 
 export interface ComposeStats {
