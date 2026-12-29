@@ -263,9 +263,21 @@ export class CompositeTileCache {
     this.releaseTexture(tex, texW, texH);
   }
 
-  invalidate(): void {
-    for (const entry of this.entries.values()) {
-      this.releaseTexture(entry.texture, entry.texW, entry.texH);
+  invalidate(options?: { releaseMemory?: boolean }): void {
+    if (options?.releaseMemory) {
+      if (!this.gl.isContextLost()) {
+        for (const entry of this.entries.values()) {
+          this.gl.deleteTexture(entry.texture);
+        }
+        for (const tex of this.freeFullTiles) {
+          this.gl.deleteTexture(tex);
+        }
+      }
+      this.freeFullTiles = [];
+    } else {
+      for (const entry of this.entries.values()) {
+        this.releaseTexture(entry.texture, entry.texW, entry.texH);
+      }
     }
     this.entries.clear();
     this.knownEmptyKeys.clear();
@@ -386,11 +398,11 @@ function copyFboRectToTexture(
   tileW: number,
   tileH: number
 ): void {
-  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbo);
-  gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, srcTex, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, srcTex, 0);
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, dstTex);
   gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, tileW, tileH);
   gl.bindTexture(gl.TEXTURE_2D, null);
-  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 }

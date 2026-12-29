@@ -260,18 +260,29 @@ export class OverlayTextureCache {
     return tex;
   }
 
-  releaseAll(): void {
+  releaseAll(options?: { releaseMemory?: boolean }): void {
+    const releaseMemory = Boolean(options?.releaseMemory);
+    const canDelete = !this.gl.isContextLost();
+
     for (const entry of this.strokeMaskCache.values()) {
-      this.releaseR8Tile(entry.texture);
+      if (releaseMemory) {
+        if (canDelete) this.gl.deleteTexture(entry.texture);
+      } else {
+        this.releaseR8Tile(entry.texture);
+      }
     }
     this.strokeMaskCache.clear();
 
     for (const entry of this.floatLiftCache.values()) {
-      this.releaseR8Tile(entry.texture);
+      if (releaseMemory) {
+        if (canDelete) this.gl.deleteTexture(entry.texture);
+      } else {
+        this.releaseR8Tile(entry.texture);
+      }
     }
     this.floatLiftCache.clear();
 
-    if (!this.gl.isContextLost()) {
+    if (canDelete) {
       for (const entry of this.cachedFloatImages.values()) {
         this.gl.deleteTexture(entry.texture);
       }
@@ -279,9 +290,22 @@ export class OverlayTextureCache {
     this.cachedFloatImages.clear();
 
     for (const entry of this.patchTileCache.values()) {
-      this.releaseRgbaTile(entry.texture);
+      if (releaseMemory) {
+        if (canDelete) this.gl.deleteTexture(entry.texture);
+      } else {
+        this.releaseRgbaTile(entry.texture);
+      }
     }
     this.patchTileCache.clear();
+
+    if (releaseMemory) {
+      if (canDelete) {
+        for (const tex of this.freeRgbaTiles) this.gl.deleteTexture(tex);
+        for (const tex of this.freeR8Tiles) this.gl.deleteTexture(tex);
+      }
+      this.freeRgbaTiles = [];
+      this.freeR8Tiles = [];
+    }
   }
 
   onContextLost(): void {

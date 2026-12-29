@@ -12,7 +12,6 @@ layout(location = 0) in vec2 a_pos;
 uniform vec4 u_rect;
 uniform mat3 u_cam;
 uniform vec2 u_vpCssSize;
-uniform float u_depth;
 out vec2 v_uv;
 out vec2 v_canvasPos;
 void main() {
@@ -25,7 +24,7 @@ void main() {
   );
   v_canvasPos = canvasPos;
   v_uv = unit;
-  gl_Position = vec4(ndc, u_depth, 1.0);
+  gl_Position = vec4(ndc, 0.0, 1.0);
 }
 `;
 

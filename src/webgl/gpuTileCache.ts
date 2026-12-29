@@ -95,7 +95,11 @@ export class GpuTileCache {
     return slot;
   }
 
-  clear(): void {
+  clear(options?: { releaseMemory?: boolean }): void {
+    if (options?.releaseMemory) {
+      this.dispose();
+      return;
+    }
     for (const slot of this.rgbaEntries.values()) {
       this.releaseSlot(slot);
     }

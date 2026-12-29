@@ -70,7 +70,6 @@ export class WebGLTileCompositor {
   private readonly maxViewportWidth: number;
   private readonly maxViewportHeight: number;
   private readonly premultiplyOutput: boolean;
-  private readonly hasDepthBuffer: boolean;
 
   private readonly camMat3 = new Float32Array(9);
 
@@ -99,6 +98,8 @@ export class WebGLTileCompositor {
       preserveDrawingBuffer: false,
       antialias: false,
       alpha: true,
+      depth: false,
+      stencil: false,
       premultipliedAlpha: requestedPremultiply,
       powerPreference: 'high-performance',
       ...options?.contextAttributes,
@@ -110,7 +111,6 @@ export class WebGLTileCompositor {
 
     const actualAttrs = gl.getContextAttributes();
     this.premultiplyOutput = actualAttrs?.premultipliedAlpha ?? requestedPremultiply;
-    this.hasDepthBuffer = Boolean(actualAttrs?.depth);
 
     this.maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 4096;
     const maxRb = Number(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)) || this.maxTextureSize;
@@ -176,14 +176,14 @@ export class WebGLTileCompositor {
     this.resizeViewport(width, height);
   }
 
-  invalidateCache(): void {
-    this.compositeCache.invalidate();
-    this.overlayCache.releaseAll();
+  invalidateCache(options?: { releaseMemory?: boolean }): void {
+    this.compositeCache.invalidate(options);
+    this.overlayCache.releaseAll(options);
   }
 
-  invalidateTileCache(): void {
-    this.invalidateCache();
-    this.gpuCache.clear();
+  invalidateTileCache(options?: { releaseMemory?: boolean }): void {
+    this.invalidateCache(options);
+    this.gpuCache.clear(options);
   }
 
   compose(scene: RenderScene, options?: ComposeOptions): ComposeStats {
@@ -346,7 +346,6 @@ export class WebGLTileCompositor {
     const backdropColors = computeViewportBackdropColors(scene.background, viewport.backdrop, this.premultiplyOutput);
     const visibleTileCount = (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
     const hasEmptyVisibleTile = tilesToBlit.length < visibleTileCount;
-    const useEarlyZ = hasEmptyVisibleTile && tilesToBlit.length > 0 && this.hasDepthBuffer;
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.disable(gl.BLEND);
@@ -355,23 +354,16 @@ export class WebGLTileCompositor {
     gl.disable(gl.DEPTH_TEST);
     gl.viewport(0, 0, drawW, drawH);
     gl.clearColor(0, 0, 0, 0);
-    if (useEarlyZ) {
-      gl.depthMask(true);
-      gl.clearDepth(1.0);
-      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    } else {
-      gl.clear(gl.COLOR_BUFFER_BIT);
-    }
+    gl.clear(gl.COLOR_BUFFER_BIT);
 
     gl.bindVertexArray(this.vao);
 
-    const drawBackdropPass = (depthZ: number) => {
+    const drawBackdropPass = () => {
       const prog = this.progViewportBackdrop;
       gl.useProgram(prog.program);
       gl.uniform4f(prog.uniforms.u_rect, 0, 0, width, height);
       gl.uniformMatrix3fv(prog.uniforms.u_cam, false, camMat3);
       gl.uniform2f(prog.uniforms.u_vpCssSize, cssW, cssH);
-      gl.uniform1f(prog.uniforms.u_depth, depthZ);
       gl.uniform4f(
         prog.uniforms.u_colorA,
         backdropColors.emptyColorA[0],
@@ -391,7 +383,7 @@ export class WebGLTileCompositor {
       drawCalls++;
     };
 
-    const drawTileBlitPass = (depthZ: number) => {
+    const drawTileBlitPass = () => {
       if (tilesToBlit.length === 0) return;
       const effectiveFilter: ViewportFilterMode = viewport.filter ?? 'nearest';
       const prog = this.progBlitViewport;
@@ -401,7 +393,6 @@ export class WebGLTileCompositor {
       gl.activeTexture(gl.TEXTURE0);
       gl.uniformMatrix3fv(prog.uniforms.u_cam, false, camMat3);
       gl.uniform2f(prog.uniforms.u_vpCssSize, cssW, cssH);
-      gl.uniform1f(prog.uniforms.u_depth, depthZ);
       gl.uniform1i(prog.uniforms.u_hasBackdrop, backdropColors.tileHasBackdrop ? 1 : 0);
       gl.uniform4f(
         prog.uniforms.u_bdColorA,
@@ -452,21 +443,12 @@ export class WebGLTileCompositor {
     };
 
     if (!hasEmptyVisibleTile) {
-      drawTileBlitPass(0.0);
+      drawTileBlitPass();
     } else if (tilesToBlit.length === 0) {
-      drawBackdropPass(0.0);
-    } else if (useEarlyZ) {
-      gl.enable(gl.DEPTH_TEST);
-      gl.depthFunc(gl.LESS);
-      gl.depthMask(true);
-      drawTileBlitPass(0.0);
-      gl.depthMask(false);
-      drawBackdropPass(0.5);
-      gl.depthMask(true);
-      gl.disable(gl.DEPTH_TEST);
+      drawBackdropPass();
     } else {
-      drawBackdropPass(0.0);
-      drawTileBlitPass(0.0);
+      drawBackdropPass();
+      drawTileBlitPass();
     }
 
     this.unbindAllTextureUnits();
@@ -594,7 +576,6 @@ export class WebGLTileCompositor {
       'u_rect',
       'u_cam',
       'u_vpCssSize',
-      'u_depth',
       'u_colorA',
       'u_colorB',
       'u_checkerSize',
@@ -603,7 +584,6 @@ export class WebGLTileCompositor {
       'u_rect',
       'u_cam',
       'u_vpCssSize',
-      'u_depth',
       'u_src',
       'u_hasBackdrop',
       'u_bdColorA',

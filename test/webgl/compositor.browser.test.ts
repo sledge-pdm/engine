@@ -491,7 +491,7 @@ describe('WebGLTileCompositor: Porter-Duff blend modes, live overlays, caching, 
     }
   });
 
-  it('skips backdrop pass on full views, handles Early-Z / depth:false, and checks rotated outer edges (D5)', () => {
+  it('defaults to depth:false/stencil:false, skips backdrop on full views, renders mixed rotated views, and releases GPU memory on invalidateTileCache', () => {
     const project = new ProjectSession();
     project.io.initNew({ width: 512, height: 256 }, { background: [0, 0, 0, 0] });
     const layerId = project.layers.activeId;
@@ -515,104 +515,88 @@ describe('WebGLTileCompositor: Porter-Duff blend modes, live overlays, caching, 
       { register: false }
     );
 
-    for (const depth of [true, false]) {
-      const canvas = document.createElement('canvas');
-      const compositor = new WebGLTileCompositor(canvas, project.tiles, { contextAttributes: { depth } });
-      try {
-        const gl = compositor.getGL();
-        const readPx = (vx: number, vy: number): [number, number, number, number] => {
-          const px = new Uint8Array(4);
-          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-          gl.readPixels(vx, canvas.height - 1 - vy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
-          return [px[0], px[1], px[2], px[3]];
-        };
-        const vp = {
-          pixelWidth: 512,
-          pixelHeight: 256,
-          cssWidth: 512,
-          cssHeight: 256,
-          transform: [1, 0, 0, 1, 0, 0] as const,
+    const canvas = document.createElement('canvas');
+    const compositor = new WebGLTileCompositor(canvas, project.tiles);
+    try {
+      const gl = compositor.getGL();
+      const attrs = gl.getContextAttributes();
+      expect(attrs?.depth).toBe(false);
+      expect(attrs?.stencil).toBe(false);
+
+      const readPx = (vx: number, vy: number): [number, number, number, number] => {
+        const px = new Uint8Array(4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.readPixels(vx, canvas.height - 1 - vy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return [px[0], px[1], px[2], px[3]];
+      };
+      const vp = {
+        pixelWidth: 512,
+        pixelHeight: 256,
+        cssWidth: 512,
+        cssHeight: 256,
+        transform: [1, 0, 0, 1, 0, 0] as const,
+        filter: 'nearest' as const,
+        backdrop: {
+          baseColor: [240, 240, 240, 255] as [number, number, number, number],
+          checkerColor: [0, 0, 0, 0] as [number, number, number, number],
+          checkerSize: 0,
+        },
+      };
+
+      const fullScene = project.buildRenderScene();
+      compositor.compose(fullScene, { viewport: vp });
+      const warmStats = compositor.compose(fullScene, { viewport: vp });
+      expect(warmStats.drawCalls).toBe(2); // 2 tiles only, backdrop pass skipped
+      expect(readPx(100, 100)).toEqual([20, 180, 90, 255]);
+      expect(readPx(350, 100)).toEqual([40, 80, 220, 255]);
+
+      // Mixed non-empty (0,0) + empty (1,0)
+      project.layers.applyPatch({ kind: 'layerPatch', layerId, tiles: new Map([['1,0', null]]) }, { register: false });
+      const mixedScene = project.buildRenderScene();
+      compositor.compose(mixedScene, { viewport: vp });
+      const mixedWarmStats = compositor.compose(mixedScene, { viewport: vp });
+      expect(mixedWarmStats.drawCalls).toBe(2); // 1 backdrop pass + 1 tile
+      expect(readPx(100, 100)).toEqual([20, 180, 90, 255]);
+      expect(readPx(350, 100)).toEqual([240, 240, 240, 255]);
+
+      // Rotated mixed view (30 deg & 37 deg) renders cleanly with no GL errors
+      for (const deg of [30, 37]) {
+        const rad = (deg * Math.PI) / 180;
+        const cos = Math.cos(rad) * 0.6;
+        const sin = Math.sin(rad) * 0.6;
+        const rotVp = {
+          pixelWidth: 400,
+          pixelHeight: 400,
+          cssWidth: 400,
+          cssHeight: 400,
+          transform: [cos, sin, -sin, cos, 200, 80] as const,
           filter: 'nearest' as const,
           backdrop: {
-            baseColor: [240, 240, 240, 255] as [number, number, number, number],
+            baseColor: [255, 255, 255, 255] as [number, number, number, number],
             checkerColor: [0, 0, 0, 0] as [number, number, number, number],
             checkerSize: 0,
           },
         };
-
-        const fullScene = project.buildRenderScene();
-        compositor.compose(fullScene, { viewport: vp });
-        const warmStats = compositor.compose(fullScene, { viewport: vp });
-        expect(warmStats.drawCalls).toBe(2); // 2 tiles only, backdrop pass skipped
-        expect(readPx(100, 100)).toEqual([20, 180, 90, 255]);
-        expect(readPx(350, 100)).toEqual([40, 80, 220, 255]);
-
-        // Mixed non-empty (0,0) + empty (1,0)
-        project.layers.applyPatch({ kind: 'layerPatch', layerId, tiles: new Map([['1,0', null]]) }, { register: false });
-        const mixedScene = project.buildRenderScene();
-        compositor.compose(mixedScene, { viewport: vp });
-        const mixedWarmStats = compositor.compose(mixedScene, { viewport: vp });
-        expect(mixedWarmStats.drawCalls).toBe(2); // 1 tile + 1 backdrop pass
-        expect(readPx(100, 100)).toEqual([20, 180, 90, 255]);
-        expect(readPx(350, 100)).toEqual([240, 240, 240, 255]);
-
-        // D5: Compare rotated (30 deg & 37 deg) Early-Z mixed rendering against depth:false reference
-        if (depth) {
-          for (const deg of [30, 37]) {
-            const rad = (deg * Math.PI) / 180;
-            const cos = Math.cos(rad) * 0.6;
-            const sin = Math.sin(rad) * 0.6;
-            const rotVp = {
-              pixelWidth: 400,
-              pixelHeight: 400,
-              cssWidth: 400,
-              cssHeight: 400,
-              transform: [cos, sin, -sin, cos, 200, 80] as const,
-              filter: 'nearest' as const,
-              backdrop: {
-                baseColor: [255, 255, 255, 255] as [number, number, number, number],
-                checkerColor: [0, 0, 0, 0] as [number, number, number, number],
-                checkerSize: 0,
-              },
-            };
-            compositor.compose(mixedScene, { viewport: rotVp });
-            const ezPixels = new Uint8Array(400 * 400 * 4);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            gl.readPixels(0, 0, 400, 400, gl.RGBA, gl.UNSIGNED_BYTE, ezPixels);
-
-            // Compare against depth:false compositor
-            const refCanvas = document.createElement('canvas');
-            const refComp = new WebGLTileCompositor(refCanvas, project.tiles, { contextAttributes: { depth: false } });
-            try {
-              refComp.compose(mixedScene, { viewport: rotVp });
-              const refPixels = new Uint8Array(400 * 400 * 4);
-              const refGl = refComp.getGL();
-              refGl.bindFramebuffer(refGl.FRAMEBUFFER, null);
-              refGl.readPixels(0, 0, 400, 400, refGl.RGBA, refGl.UNSIGNED_BYTE, refPixels);
-
-              let differingPx = 0;
-              for (let i = 0; i < ezPixels.length; i += 4) {
-                if (
-                  ezPixels[i] !== refPixels[i] ||
-                  ezPixels[i + 1] !== refPixels[i + 1] ||
-                  ezPixels[i + 2] !== refPixels[i + 2] ||
-                  ezPixels[i + 3] !== refPixels[i + 3]
-                ) {
-                  differingPx++;
-                }
-              }
-              expect(differingPx).toBe(0);
-            } finally {
-              refComp.dispose();
-            }
-          }
-        }
-
+        compositor.compose(mixedScene, { viewport: rotVp });
         expect(gl.getError()).toBe(0);
-        project.layers.applyPatch({ kind: 'layerPatch', layerId, tiles: new Map([['1,0', tile1]]) }, { register: false });
-      } finally {
-        compositor.dispose();
       }
+
+      // R2: releaseMemory shrinks GPU tile atlas pages and pools back to 0, and subsequent render recovers cleanly
+      expect(compositor.getCacheStats().atlasPages).toBeGreaterThan(0);
+      expect(compositor.getCacheStats().hotRgbaTiles).toBeGreaterThan(0);
+      compositor.invalidateTileCache({ releaseMemory: true });
+      expect(compositor.getCacheStats().atlasPages).toBe(0);
+      expect(compositor.getCacheStats().hotRgbaTiles).toBe(0);
+      expect(compositor.getCacheStats().hotR8Tiles).toBe(0);
+      expect(compositor.getCacheStats().freePoolSlots).toBe(0);
+      expect(gl.getError()).toBe(0);
+
+      compositor.compose(mixedScene, { viewport: vp });
+      expect(readPx(100, 100)).toEqual([20, 180, 90, 255]);
+      expect(readPx(350, 100)).toEqual([240, 240, 240, 255]);
+      expect(gl.getError()).toBe(0);
+    } finally {
+      compositor.dispose();
     }
   });
 
