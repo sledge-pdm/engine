@@ -33,8 +33,9 @@ export class GpuTileCache {
   private readonly maxHotR8Tiles: number;
   private readonly slotsPerPage: number;
 
-  private readonly entries = new Map<TileId, CachedTileEntry>();
-  private accessSeq = 0;
+  // Insertion order encodes LRU (head = oldest, tail = most recently used).
+  private readonly rgbaEntries = new Map<TileId, GpuSlotHandle>();
+  private readonly r8Entries = new Map<TileId, GpuSlotHandle>();
 
   private freeIndividualRgba: WebGLTexture[] = [];
   private freeIndividualR8: WebGLTexture[] = [];
@@ -58,14 +59,21 @@ export class GpuTileCache {
   }
 
   isHot(id: TileId): boolean {
-    return this.entries.has(id);
+    return this.rgbaEntries.has(id) || this.r8Entries.has(id);
   }
 
   ensureSlot(id: TileId, pinnedIds?: ReadonlySet<TileId>): GpuSlotHandle | undefined {
-    const existing = this.entries.get(id);
-    if (existing) {
-      existing.lastUsedSeq = ++this.accessSeq;
-      return existing.slot;
+    const existingRgba = this.rgbaEntries.get(id);
+    if (existingRgba) {
+      this.rgbaEntries.delete(id);
+      this.rgbaEntries.set(id, existingRgba);
+      return existingRgba;
+    }
+    const existingR8 = this.r8Entries.get(id);
+    if (existingR8) {
+      this.r8Entries.delete(id);
+      this.r8Entries.set(id, existingR8);
+      return existingR8;
     }
 
     const raw = this.tiles.getRawTile(id);
@@ -78,24 +86,33 @@ export class GpuTileCache {
 
     const slot = this.acquireSlot(format);
     this.uploadRawToSlot(slot, raw);
-    this.entries.set(id, {
-      id,
-      slot,
-      lastUsedSeq: ++this.accessSeq,
-    });
+    if (format === 'rgba8') {
+      this.rgbaEntries.set(id, slot);
+    } else {
+      this.r8Entries.set(id, slot);
+    }
     this.uploads++;
     return slot;
   }
 
-  clear(): void {
-    for (const entry of this.entries.values()) {
-      this.releaseSlot(entry.slot);
+  clear(options?: { releaseMemory?: boolean }): void {
+    if (options?.releaseMemory) {
+      this.dispose();
+      return;
     }
-    this.entries.clear();
+    for (const slot of this.rgbaEntries.values()) {
+      this.releaseSlot(slot);
+    }
+    this.rgbaEntries.clear();
+    for (const slot of this.r8Entries.values()) {
+      this.releaseSlot(slot);
+    }
+    this.r8Entries.clear();
   }
 
   onContextLost(): void {
-    this.entries.clear();
+    this.rgbaEntries.clear();
+    this.r8Entries.clear();
     this.freeIndividualRgba = [];
     this.freeIndividualR8 = [];
     this.atlasPages = [];
@@ -106,19 +123,13 @@ export class GpuTileCache {
   }
 
   getStats(): GpuTileCacheStats {
-    let hotRgbaTiles = 0;
-    let hotR8Tiles = 0;
-    for (const entry of this.entries.values()) {
-      if (entry.slot.format === 'rgba8') hotRgbaTiles++;
-      else hotR8Tiles++;
-    }
     const freePoolSlots =
       (this.mode === 'individual' ? this.freeIndividualRgba.length : this.atlasPages.reduce((sum, p) => sum + p.freeLayers.length, 0)) +
       this.freeIndividualR8.length;
 
     return {
-      hotRgbaTiles,
-      hotR8Tiles,
+      hotRgbaTiles: this.rgbaEntries.size,
+      hotR8Tiles: this.r8Entries.size,
       atlasPages: this.atlasPages.length,
       freePoolSlots,
       evictions: this.evictions,
@@ -129,45 +140,38 @@ export class GpuTileCache {
   dispose(): void {
     const gl = this.gl;
     if (!gl.isContextLost()) {
-      for (const entry of this.entries.values()) {
-        if (entry.slot.format === 'r8' || entry.slot.mode === 'individual') {
-          gl.deleteTexture(entry.slot.texture);
+      for (const slot of this.rgbaEntries.values()) {
+        if (slot.mode === 'individual') {
+          gl.deleteTexture(slot.texture);
         }
+      }
+      for (const slot of this.r8Entries.values()) {
+        gl.deleteTexture(slot.texture);
       }
       for (const tex of this.freeIndividualRgba) gl.deleteTexture(tex);
       for (const tex of this.freeIndividualR8) gl.deleteTexture(tex);
       for (const page of this.atlasPages) gl.deleteTexture(page.texture);
     }
-    this.entries.clear();
+    this.rgbaEntries.clear();
+    this.r8Entries.clear();
     this.freeIndividualRgba = [];
     this.freeIndividualR8 = [];
     this.atlasPages = [];
   }
 
   private evictIfNeeded(format: TileFormat, pinnedIds?: ReadonlySet<TileId>): void {
+    const map = format === 'rgba8' ? this.rgbaEntries : this.r8Entries;
     const limit = format === 'rgba8' ? this.maxHotTiles : this.maxHotR8Tiles;
-    let hotCount = 0;
-    for (const entry of this.entries.values()) {
-      if (entry.slot.format === format) hotCount++;
-    }
-    if (hotCount < limit) return;
+    if (map.size < limit) return;
 
-    const needed = hotCount - limit + 1;
-    const candidates: CachedTileEntry[] = [];
-    for (const entry of this.entries.values()) {
-      if (entry.slot.format !== format) continue;
-      if (pinnedIds?.has(entry.id)) continue;
-      candidates.push(entry);
-    }
-    if (candidates.length === 0) return;
-
-    candidates.sort((a, b) => a.lastUsedSeq - b.lastUsedSeq);
-    const count = Math.min(needed, candidates.length);
-    for (let i = 0; i < count; i++) {
-      const victim = candidates[i];
-      this.releaseSlot(victim.slot);
-      this.entries.delete(victim.id);
+    let needed = map.size - limit + 1;
+    for (const [id, slot] of map) {
+      if (needed <= 0) break;
+      if (pinnedIds?.has(id)) continue;
+      this.releaseSlot(slot);
+      map.delete(id);
       this.evictions++;
+      needed--;
     }
   }
 
@@ -277,12 +281,6 @@ export class GpuTileCache {
       if (page) page.freeLayers.push(slot.layerIndex);
     }
   }
-}
-
-interface CachedTileEntry {
-  readonly id: TileId;
-  readonly slot: GpuSlotHandle;
-  lastUsedSeq: number;
 }
 
 interface AtlasPage {

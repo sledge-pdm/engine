@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyEffectCpu, BlendMode, composeSceneCpu, FloatingMove, ProjectSession, Stroke } from '../../src';
+import { applyEffectCpu, BlendMode, composeSceneCpu, FloatingMove, ProjectSession, Stroke, type TileKey } from '../../src';
 import { WebGLTileCompositor } from '../../src/webgl';
 
 describe('WebGLTileCompositor: Porter-Duff blend modes, live overlays, caching, and context-loss recovery', () => {
@@ -274,6 +274,467 @@ describe('WebGLTileCompositor: Porter-Duff blend modes, live overlays, caching, 
       const cpuPatch = composeSceneCpu(scene, project.tiles, [patch, stroke2]);
       expect(computeMaxAbsDiff(gpuPatch, cpuPatch)).toBeLessThanOrEqual(1);
       expect(compositor.getGL().getError()).toBe(0);
+    } finally {
+      compositor.dispose();
+    }
+  });
+
+  it('renders viewport-fixed transform (pan/zoom/flip/backdrop/mipmap) with preserveDrawingBuffer:false and 8192x8192 canvas', () => {
+    const project = new ProjectSession();
+    const size = { width: 8192, height: 8192 };
+    project.io.initNew(size, { background: [0, 0, 0, 0] });
+    const layerId = project.layers.activeId;
+
+    const tile0 = new Uint8Array(256 * 256 * 4);
+    for (let y = 20; y < 84; y++) {
+      for (let x = 10; x < 74; x++) {
+        tile0.set([255, 0, 0, 255], (y * 256 + x) * 4);
+      }
+    }
+    const tileFar = new Uint8Array(256 * 256 * 4);
+    for (let y = 160; y < 224; y++) {
+      for (let x = 160; x < 224; x++) {
+        tileFar.set([0, 80, 255, 255], (y * 256 + x) * 4);
+      }
+    }
+    project.layers.applyPatch(
+      {
+        kind: 'layerPatch',
+        layerId,
+        tiles: new Map([
+          ['0,0', tile0],
+          ['15,15', tileFar],
+        ]),
+      },
+      { register: false }
+    );
+
+    const canvas = document.createElement('canvas');
+    const compositor = new WebGLTileCompositor(canvas, project.tiles);
+    try {
+      const gl = compositor.getGL();
+      expect(gl.getContextAttributes()?.preserveDrawingBuffer).toBe(false);
+
+      const readViewportPx = (vx: number, vy: number): [number, number, number, number] => {
+        const px = new Uint8Array(4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.readPixels(vx, canvas.height - 1 - vy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return [px[0], px[1], px[2], px[3]];
+      };
+
+      // 1. Pan + 2x zoom centered near (4000, 4000) without resizing backing buffer to 8192x8192
+      const scene = project.buildRenderScene();
+      const stats1 = compositor.compose(scene, {
+        viewport: {
+          pixelWidth: 200,
+          pixelHeight: 200,
+          cssWidth: 200,
+          cssHeight: 200,
+          transform: [2, 0, 0, 2, 100 - 4010 * 2, 100 - 4010 * 2],
+          filter: 'nearest',
+          backdrop: {
+            baseColor: [240, 240, 240, 255],
+            checkerColor: [0, 0, 0, 32],
+            checkerSize: 16,
+          },
+        },
+      });
+      expect(canvas.width).toBe(200);
+      expect(canvas.height).toBe(200);
+      expect(stats1.tilesEvaluated).toBeLessThanOrEqual(4);
+      expect(readViewportPx(100, 100)).toEqual([0, 80, 255, 255]);
+
+      // 2. Semi-transparent background parity between empty tile and empty spot in non-empty tile
+      project.canvas.setBackground([100, 0, 200, 128], { register: false });
+      const semiScene = project.buildRenderScene();
+      compositor.compose(semiScene, {
+        viewport: {
+          pixelWidth: 200,
+          pixelHeight: 200,
+          cssWidth: 200,
+          cssHeight: 200,
+          transform: [0.5, 0, 0, 0.5, 0, 0],
+          filter: 'mipmap',
+          backdrop: {
+            baseColor: [200, 200, 200, 255],
+            checkerColor: [0, 0, 0, 0],
+            checkerSize: 0,
+          },
+        },
+      });
+      const inNonEmptyTile = readViewportPx(1, 1);
+      const inEmptyTile = readViewportPx(150, 1);
+      for (let ch = 0; ch < 4; ch++) {
+        expect(Math.abs(inNonEmptyTile[ch] - inEmptyTile[ch])).toBeLessThanOrEqual(2);
+      }
+
+      // 3. Opaque background hides checkerboard identically on empty & non-empty tiles (O3)
+      project.canvas.setBackground([30, 60, 90, 255], { register: false });
+      const opaqueScene = project.buildRenderScene();
+      compositor.compose(opaqueScene, {
+        viewport: {
+          pixelWidth: 200,
+          pixelHeight: 200,
+          cssWidth: 200,
+          cssHeight: 200,
+          transform: [0.5, 0, 0, 0.5, 0, 0],
+          filter: 'nearest',
+          backdrop: {
+            baseColor: [255, 255, 255, 255],
+            checkerColor: [255, 0, 0, 255],
+            checkerSize: 8,
+          },
+        },
+      });
+      expect(readViewportPx(1, 1)).toEqual([30, 60, 90, 255]);
+      expect(readViewportPx(150, 1)).toEqual([30, 60, 90, 255]);
+
+      // 4. Horizontal flip (negative determinant) renders without face culling
+      project.canvas.setBackground([0, 0, 0, 0], { register: false });
+      compositor.compose(project.buildRenderScene(), {
+        viewport: {
+          pixelWidth: 200,
+          pixelHeight: 200,
+          cssWidth: 200,
+          cssHeight: 200,
+          transform: [-1, 0, 0, 1, 100, 0], // cx=20 -> vx=80
+          filter: 'nearest',
+        },
+      });
+      expect(readViewportPx(80, 30)).toEqual([255, 0, 0, 255]);
+      expect(gl.getError()).toBe(0);
+    } finally {
+      compositor.dispose();
+    }
+  });
+
+  it('maintains mipmap luminance continuity and clean boundary texels across partial edge tiles (O2, O6)', () => {
+    const project = new ProjectSession();
+    const width = 300;
+    const height = 300;
+    project.io.initNew({ width, height }, { background: [255, 255, 255, 255] });
+    const layerId = project.layers.activeId;
+
+    // 4px-period vertical 1px black stripes across 300x300 (theoretical mean = 191.25)
+    const buf = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const v = x % 4 === 0 ? 0 : 255;
+        const o = (y * width + x) * 4;
+        buf[o] = v;
+        buf[o + 1] = v;
+        buf[o + 2] = v;
+        buf[o + 3] = 255;
+      }
+    }
+    project.layers.replaceRgba(layerId, buf, { register: false });
+
+    const canvas = document.createElement('canvas');
+    const compositor = new WebGLTileCompositor(canvas, project.tiles);
+    try {
+      const gl = compositor.getGL();
+      const readPx = (vx: number, vy: number): [number, number, number, number] => {
+        const px = new Uint8Array(4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.readPixels(vx, canvas.height - 1 - vy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return [px[0], px[1], px[2], px[3]];
+      };
+
+      const renderAtQuarter = (useCompositeCache: boolean) => {
+        compositor.compose(project.buildRenderScene(), {
+          useCompositeCache,
+          viewport: {
+            pixelWidth: 100,
+            pixelHeight: 100,
+            cssWidth: 100,
+            cssHeight: 100,
+            transform: [0.25, 0, 0, 0.25, 0, 0],
+            filter: 'mipmap',
+          },
+        });
+      };
+
+      for (const useCache of [true, false]) {
+        renderAtQuarter(useCache);
+        const fullSample = readPx(32, 32);
+        const edgeSample = readPx(68, 32);
+        expect(Math.abs(fullSample[0] - 191)).toBeLessThanOrEqual(3);
+        expect(Math.abs(edgeSample[0] - fullSample[0])).toBeLessThanOrEqual(3);
+        expect(gl.getError()).toBe(0);
+      }
+
+      // Boundary 1px texel accuracy at 1:1 nearest & linear without u_uvClamp (O2)
+      compositor.compose(project.buildRenderScene(), {
+        viewport: {
+          pixelWidth: 300,
+          pixelHeight: 300,
+          cssWidth: 300,
+          cssHeight: 300,
+          transform: [1, 0, 0, 1, 0, 0],
+          filter: 'nearest',
+        },
+      });
+      // x=0 -> 0 (black), x=255 -> 255 (white), x=256 -> 0 (black), x=299 -> 255 (white)
+      expect(readPx(0, 10)).toEqual([0, 0, 0, 255]);
+      expect(readPx(255, 10)).toEqual([255, 255, 255, 255]);
+      expect(readPx(256, 10)).toEqual([0, 0, 0, 255]);
+      expect(readPx(299, 10)).toEqual([255, 255, 255, 255]);
+
+      // Resizing 300x300 -> 280x280 updates partial edge tile dimensions cleanly
+      project.canvas.resize({ width: 280, height: 280 }, { register: false });
+      renderAtQuarter(true);
+      const resizedEdgeSample = readPx(66, 32);
+      expect(Math.abs(resizedEdgeSample[0] - 191)).toBeLessThanOrEqual(3);
+      expect(gl.getError()).toBe(0);
+    } finally {
+      compositor.dispose();
+    }
+  });
+
+  it('defaults to depth:false/stencil:false, skips backdrop on full views, renders mixed rotated views, and releases GPU memory on invalidateTileCache', () => {
+    const project = new ProjectSession();
+    project.io.initNew({ width: 512, height: 256 }, { background: [0, 0, 0, 0] });
+    const layerId = project.layers.activeId;
+
+    const tile0 = new Uint8Array(256 * 256 * 4);
+    const tile1 = new Uint8Array(256 * 256 * 4);
+    for (let i = 0; i < 256 * 256; i++) {
+      tile0.set([20, 180, 90, 255], i * 4);
+      tile1.set([40, 80, 220, 255], i * 4);
+    }
+
+    project.layers.applyPatch(
+      {
+        kind: 'layerPatch',
+        layerId,
+        tiles: new Map([
+          ['0,0', tile0],
+          ['1,0', tile1],
+        ]),
+      },
+      { register: false }
+    );
+
+    const canvas = document.createElement('canvas');
+    const compositor = new WebGLTileCompositor(canvas, project.tiles);
+    try {
+      const gl = compositor.getGL();
+      const attrs = gl.getContextAttributes();
+      expect(attrs?.depth).toBe(false);
+      expect(attrs?.stencil).toBe(false);
+
+      const readPx = (vx: number, vy: number): [number, number, number, number] => {
+        const px = new Uint8Array(4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.readPixels(vx, canvas.height - 1 - vy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return [px[0], px[1], px[2], px[3]];
+      };
+      const vp = {
+        pixelWidth: 512,
+        pixelHeight: 256,
+        cssWidth: 512,
+        cssHeight: 256,
+        transform: [1, 0, 0, 1, 0, 0] as const,
+        filter: 'nearest' as const,
+        backdrop: {
+          baseColor: [240, 240, 240, 255] as [number, number, number, number],
+          checkerColor: [0, 0, 0, 0] as [number, number, number, number],
+          checkerSize: 0,
+        },
+      };
+
+      const fullScene = project.buildRenderScene();
+      compositor.compose(fullScene, { viewport: vp });
+      const warmStats = compositor.compose(fullScene, { viewport: vp });
+      expect(warmStats.drawCalls).toBe(2); // 2 tiles only, backdrop pass skipped
+      expect(readPx(100, 100)).toEqual([20, 180, 90, 255]);
+      expect(readPx(350, 100)).toEqual([40, 80, 220, 255]);
+
+      // Mixed non-empty (0,0) + empty (1,0)
+      project.layers.applyPatch({ kind: 'layerPatch', layerId, tiles: new Map([['1,0', null]]) }, { register: false });
+      const mixedScene = project.buildRenderScene();
+      compositor.compose(mixedScene, { viewport: vp });
+      const mixedWarmStats = compositor.compose(mixedScene, { viewport: vp });
+      expect(mixedWarmStats.drawCalls).toBe(2); // 1 backdrop pass + 1 tile
+      expect(readPx(100, 100)).toEqual([20, 180, 90, 255]);
+      expect(readPx(350, 100)).toEqual([240, 240, 240, 255]);
+
+      // Rotated mixed view (30 deg & 37 deg) renders cleanly with no GL errors
+      for (const deg of [30, 37]) {
+        const rad = (deg * Math.PI) / 180;
+        const cos = Math.cos(rad) * 0.6;
+        const sin = Math.sin(rad) * 0.6;
+        const rotVp = {
+          pixelWidth: 400,
+          pixelHeight: 400,
+          cssWidth: 400,
+          cssHeight: 400,
+          transform: [cos, sin, -sin, cos, 200, 80] as const,
+          filter: 'nearest' as const,
+          backdrop: {
+            baseColor: [255, 255, 255, 255] as [number, number, number, number],
+            checkerColor: [0, 0, 0, 0] as [number, number, number, number],
+            checkerSize: 0,
+          },
+        };
+        compositor.compose(mixedScene, { viewport: rotVp });
+        expect(gl.getError()).toBe(0);
+      }
+
+      // R2: releaseMemory shrinks GPU tile atlas pages and pools back to 0, and subsequent render recovers cleanly
+      expect(compositor.getCacheStats().atlasPages).toBeGreaterThan(0);
+      expect(compositor.getCacheStats().hotRgbaTiles).toBeGreaterThan(0);
+      compositor.invalidateTileCache({ releaseMemory: true });
+      expect(compositor.getCacheStats().atlasPages).toBe(0);
+      expect(compositor.getCacheStats().hotRgbaTiles).toBe(0);
+      expect(compositor.getCacheStats().hotR8Tiles).toBe(0);
+      expect(compositor.getCacheStats().freePoolSlots).toBe(0);
+      expect(gl.getError()).toBe(0);
+
+      compositor.compose(mixedScene, { viewport: vp });
+      expect(readPx(100, 100)).toEqual([20, 180, 90, 255]);
+      expect(readPx(350, 100)).toEqual([240, 240, 240, 255]);
+      expect(gl.getError()).toBe(0);
+    } finally {
+      compositor.dispose();
+    }
+  });
+
+  it('protects in-frame queued tiles from LRU eviction when visible tiles exceed maxCompositeTiles (D1)', () => {
+    const project = new ProjectSession();
+    const tilesPerSide = 6; // 36 tiles > maxCompositeTiles (16)
+    const size = { width: tilesPerSide * 256, height: tilesPerSide * 256 };
+    project.io.initNew(size, { background: [0, 0, 0, 0] });
+    const layerId = project.layers.activeId;
+
+    const patchTiles = new Map<TileKey, Uint8Array>();
+    for (let ty = 0; ty < tilesPerSide; ty++) {
+      for (let tx = 0; tx < tilesPerSide; tx++) {
+        const buf = new Uint8Array(256 * 256 * 4);
+        const r = tx * 40 + 20;
+        const g = ty * 40 + 20;
+        const b = ((tx + ty) * 20 + 30) & 255;
+        for (let i = 0; i < 256 * 256; i++) {
+          const o = i * 4;
+          buf[o] = r;
+          buf[o + 1] = g;
+          buf[o + 2] = b;
+          buf[o + 3] = 255;
+        }
+        patchTiles.set(`${tx},${ty}`, buf);
+      }
+    }
+    project.layers.applyPatch({ kind: 'layerPatch', layerId, tiles: patchTiles }, { register: false });
+
+    const canvas = document.createElement('canvas');
+    // Force overflow: 36 visible non-empty tiles in a single frame with maxCompositeTiles=16
+    const compositor = new WebGLTileCompositor(canvas, project.tiles, { maxHotTiles: 64, maxCompositeTiles: 16 });
+    try {
+      const gl = compositor.getGL();
+      const vp = {
+        pixelWidth: 384,
+        pixelHeight: 384,
+        cssWidth: 384,
+        cssHeight: 384,
+        transform: [0.25, 0, 0, 0.25, 0, 0] as const, // 1536 -> 384 (64px per tile)
+        filter: 'nearest' as const,
+      };
+      compositor.compose(project.buildRenderScene(), { viewport: vp });
+
+      const px = new Uint8Array(4);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      for (let ty = 0; ty < tilesPerSide; ty++) {
+        for (let tx = 0; tx < tilesPerSide; tx++) {
+          const vx = tx * 64 + 32;
+          const vy = ty * 64 + 32;
+          gl.readPixels(vx, canvas.height - 1 - vy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+          const expectedR = tx * 40 + 20;
+          const expectedG = ty * 40 + 20;
+          const expectedB = ((tx + ty) * 20 + 30) & 255;
+          expect([px[0], px[1], px[2], px[3]]).toEqual([expectedR, expectedG, expectedB, 255]);
+        }
+      }
+      expect(gl.getError()).toBe(0);
+    } finally {
+      compositor.dispose();
+    }
+  });
+
+  it('skips per-tile signature evaluation on unchanged-scene pan/zoom and invalidates on edits or overlays (O1)', () => {
+    const project = new ProjectSession();
+    project.io.initNew({ width: 512, height: 256 }, { background: [0, 0, 0, 0] });
+    const layerId = project.layers.activeId;
+
+    const tile0 = new Uint8Array(256 * 256 * 4);
+    for (let i = 0; i < 256 * 256; i++) tile0.set([200, 40, 40, 255], i * 4);
+    project.layers.applyPatch({ kind: 'layerPatch', layerId, tiles: new Map([['0,0', tile0]]) }, { register: false });
+
+    const canvas = document.createElement('canvas');
+    const compositor = new WebGLTileCompositor(canvas, project.tiles);
+    try {
+      const gl = compositor.getGL();
+      const readPx = (vx: number, vy: number): [number, number, number, number] => {
+        const px = new Uint8Array(4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.readPixels(vx, canvas.height - 1 - vy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return [px[0], px[1], px[2], px[3]];
+      };
+
+      const vpFull = {
+        pixelWidth: 512,
+        pixelHeight: 256,
+        cssWidth: 512,
+        cssHeight: 256,
+        transform: [1, 0, 0, 1, 0, 0] as const,
+        filter: 'nearest' as const,
+      };
+      const stats1 = compositor.compose(project.buildRenderScene(), { viewport: vpFull });
+      expect(stats1.tilesRecomposed).toBe(1);
+      expect(stats1.tilesCacheHit).toBe(0);
+
+      // Camera-only pan -> scene unchanged fast path hits cache with 0 recomposes
+      const statsPan = compositor.compose(project.buildRenderScene(), {
+        viewport: { ...vpFull, transform: [1, 0, 0, 1, 10, 0] },
+      });
+      expect(statsPan.tilesRecomposed).toBe(0);
+      expect(statsPan.tilesCacheHit).toBe(1);
+      expect(readPx(20, 20)).toEqual([200, 40, 40, 255]);
+
+      // Off-screen edit on tile (1,0) while viewing only tile (1,0), then pan back to tile (0,0) -> (0,0) still hits signature cache!
+      const tile1 = new Uint8Array(256 * 256 * 4);
+      for (let i = 0; i < 256 * 256; i++) tile1.set([40, 200, 80, 255], i * 4);
+      project.layers.applyPatch({ kind: 'layerPatch', layerId, tiles: new Map([['1,0', tile1]]) }, { register: false });
+
+      const statsRight = compositor.compose(project.buildRenderScene(), {
+        viewport: { ...vpFull, pixelWidth: 256, cssWidth: 256, transform: [1, 0, 0, 1, -256, 0] },
+      });
+      expect(statsRight.tilesRecomposed).toBe(1);
+
+      const statsBackBoth = compositor.compose(project.buildRenderScene(), { viewport: vpFull });
+      expect(statsBackBoth.tilesRecomposed).toBe(0);
+      expect(statsBackBoth.tilesCacheHit).toBe(2);
+
+      // Active stroke overlay -> recomposes touched tile, and cancelling overlay restores clean tile immediately
+      const stroke = new Stroke({
+        layerId,
+        canvasSize: project.canvas.size,
+        style: { shape: 'square', color: [10, 20, 240, 255], size: 16, opacity: 1 },
+      });
+      stroke.stampPoint({ x: 30, y: 30 });
+      const statsStroke = compositor.compose(project.buildRenderScene(), { viewport: vpFull, overlays: [stroke] });
+      expect(statsStroke.tilesRecomposed).toBe(1);
+      expect(statsStroke.tilesCacheHit).toBe(1);
+      expect(readPx(30, 30)).toEqual([10, 20, 240, 255]);
+
+      const statsAfterCancel = compositor.compose(project.buildRenderScene(), { viewport: vpFull });
+      expect(statsAfterCancel.tilesRecomposed).toBe(1);
+      expect(readPx(30, 30)).toEqual([200, 40, 40, 255]);
+
+      // Opacity change immediately invalidates
+      project.layers.setProps(layerId, { opacity: 0.5 }, { register: false });
+      const statsOpacity = compositor.compose(project.buildRenderScene(), { viewport: vpFull });
+      expect(statsOpacity.tilesRecomposed).toBe(2);
+      expect(gl.getError()).toBe(0);
     } finally {
       compositor.dispose();
     }
